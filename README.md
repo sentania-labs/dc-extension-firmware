@@ -17,6 +17,29 @@ This is a power monitoring and control module for the JetKVM platform, built on 
 
 If you've found an issue and want to report it, please check our [Issues](https://github.com/jetkvm/dc-extension-firmware/issues) page. Make sure the description contains information about the firmware version you're using, your hardware setup, and a clear explanation of the steps to reproduce the issue.
 
+## Firmware update
+
+The firmware can be updated by the JetKVM over the UART, without a reset and without a change of the power output. For this the flash holds a small first stage in front of the firmware:
+
+| Flash offset | Size | Content |
+|---|---|---|
+| `0x000000` | 32 KB | first stage (`boot/stage1.c`), only written by a hand flash |
+| `0x008000` | 480 KB | firmware |
+| `0x080000` | 4 KB | stored settings |
+| `0x081000` | 4 KB | install marker: set by `UPD_APPLY`, cleared by the new firmware when it runs |
+| `0x082000` | 480 KB | staging area for a received update |
+
+The build makes two files:
+
+- `jetkvm-dc-<version>.uf2`: first stage and firmware, for a flash by hand (hold the boot button while plugging in USB, copy the file). It also erases the install marker and the start of the staging area, so what is flashed by hand is what runs afterwards. The stored settings are kept. Do this with the server off: a hand flash resets the chip, and the power output is expected to be off until the firmware runs again.
+- `jetkvm-dc-<version>.upd`: the firmware alone, for updates over the UART.
+
+Only an image that was verified and for which `UPD_APPLY` was sent is ever installed. An image has to say that it is the firmware of this board and that its start-up keeps the power output through the update (`upd_desc` in `jetkvm-dc.c`); the build checks that this is true. A new firmware that never comes up is started 5 times by the first stage, then the board waits in USB boot mode for a flash by hand.
+
+`tools/upd_send.py` sends a `.upd` file the way the JetKVM does. `make -C test` runs the host tests of the update code.
+
 # Development
 
 The firmware is written in C using the Raspberry Pi Pico SDK. Knowledge of C programming and embedded systems is recommended. To get started, see [Getting Started with the Raspberry Pi Pico-Series](https://rptl.io/pico-get-started) for information on how to install the SDK and build the project.
+
+The firmware is linked for the slot behind the first stage (`memmap_app.ld`). Do not flash `jetkvm-dc.elf` or `jetkvm-dc.bin` on their own to a board without the first stage, use the `.uf2`. The start-up code runs its own early resets in the place of `runtime_init_early_resets` of the pico-sdk (see `pwr_keep_early_resets` in `jetkvm-dc.c`); the build is checked with pico-sdk 2.0.0 and 2.3.1.

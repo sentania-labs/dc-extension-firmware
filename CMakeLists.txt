@@ -25,6 +25,10 @@ endif()
 # ====================================================================================
 set(PICO_BOARD pico CACHE STRING "Board type")
 
+# The .uf2 is made by tools/mkupd.py (first stage + firmware), picotool is not needed
+set(PICO_NO_PICOTOOL 1)
+set(JETKVM_VERSION 0.3.0)
+
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
 
@@ -35,10 +39,17 @@ pico_sdk_init()
 
 # Add executable. Default name is the project name.
 
-add_executable(jetkvm-dc jetkvm-dc.c driver_ina219.c flash_store.c)
+add_executable(jetkvm-dc jetkvm-dc.c driver_ina219.c flash_store.c uart_update.c update_image.c)
 
 pico_set_program_name(jetkvm-dc "jetkvm-dc")
-pico_set_program_version(jetkvm-dc "0.2.0")
+pico_set_program_version(jetkvm-dc "${JETKVM_VERSION}")
+
+# The firmware runs behind the first stage, see update_image.h
+pico_set_linker_script(jetkvm-dc ${CMAKE_CURRENT_LIST_DIR}/memmap_app.ld)
+
+# The firmware has its own early resets that keep the power pin through an update,
+# see pwr_keep_early_resets in jetkvm-dc.c. The first stage keeps those of the SDK.
+target_compile_definitions(jetkvm-dc PRIVATE PICO_RUNTIME_SKIP_INIT_EARLY_RESETS=1)
 
 # Modify the below lines to enable/disable output over UART/USB
 pico_enable_stdio_uart(jetkvm-dc 0)
@@ -57,9 +68,44 @@ target_include_directories(jetkvm-dc PRIVATE
 target_link_libraries(jetkvm-dc 
         hardware_watchdog
         hardware_i2c
+        hardware_flash
+        hardware_resets
+        hardware_sync
         )
 
 pico_add_extra_outputs(jetkvm-dc)
+
+# First stage: finishes an interrupted install and starts the firmware
+add_executable(jetkvm-dc-boot boot/stage1.c update_image.c)
+
+target_include_directories(jetkvm-dc-boot PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}
+)
+
+target_link_libraries(jetkvm-dc-boot
+        pico_runtime
+        pico_bootrom
+        hardware_flash
+        hardware_sync
+        )
+
+pico_add_extra_outputs(jetkvm-dc-boot)
+
+# The code that rewrites the firmware must not be turned into library calls
+set_source_files_properties(update_image.c PROPERTIES COMPILE_OPTIONS "-fno-tree-loop-distribute-patterns;-fno-jump-tables")
+
+# jetkvm-dc-<version>.uf2 for a flash by hand, jetkvm-dc-<version>.upd for updates over the UART
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_target(jetkvm-dc-image ALL
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/check_ramfuncs.py
+            ${CMAKE_OBJDUMP} $<TARGET_FILE:jetkvm-dc> upd_apply
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/check_image.py
+            ${CMAKE_OBJDUMP} $<TARGET_FILE:jetkvm-dc>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/mkupd.py
+            jetkvm-dc.bin jetkvm-dc-${JETKVM_VERSION}.upd
+            --boot jetkvm-dc-boot.bin --uf2 jetkvm-dc-${JETKVM_VERSION}.uf2
+    DEPENDS jetkvm-dc jetkvm-dc-boot
+    VERBATIM)
 
 #The default XOSC startup time is 1ms, which is too short for our XOSC
 add_compile_definitions(

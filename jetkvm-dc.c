@@ -1,12 +1,19 @@
+#include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "pico/binary_info.h"
 #include "hardware/watchdog.h"
 #include "hardware/uart.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
+#include "hardware/resets.h"
+#include "pico/runtime_init.h"
+#include "hardware/sync.h"
 #include "driver_ina219.h"
 #include "flash_store.h"
+#include "uart_update.h"
+#include "update_image.h"
 
 #define UART_ID uart0
 #define BAUD_RATE 115200
@@ -102,14 +109,24 @@ void uart_send_version() {
 
 void on_uart_line(const char *line)
 {
-    printf("UART LINE: %s\n", line);
+    // No output to USB from the interrupt while an update is received: it can wait
+    // for the host, and the UART receive FIFO overflows meanwhile
+    bool quiet = upd_active();
+
+    if (!quiet) {
+        printf("UART LINE: %s\n", line);
+    }
     if (strcmp(line, "PWR_ON\n") == 0) {
         set_power_pin(1);
-        printf("Power ON\n");
+        if (!quiet) {
+            printf("Power ON\n");
+        }
     }
     else if (strcmp(line, "PWR_OFF\n") == 0) {
         set_power_pin(0);
-        printf("Power OFF\n");
+        if (!quiet) {
+            printf("Power OFF\n");
+        }
     }
     else if (strcmp(line, "RESTORE_MODE_OFF\n") == 0) {
         set_restore_mode(RESTORE_MODE_OFF);
@@ -124,11 +141,27 @@ void on_uart_line(const char *line)
     }
 }
 
+void upd_send(const char *line)
+{
+    uart_puts(UART_ID, line);
+}
+
+// Installs the staged firmware and starts it. The power pin is not touched and
+// nothing may interrupt: the interrupt handlers are in the flash that is rewritten.
+void upd_apply_staged()
+{
+    uart_tx_wait_blocking(UART_ID);
+    uint32_t ints = save_and_disable_interrupts();
+    upd_apply();
+    restore_interrupts(ints);
+}
+
 void on_uart_rx()
 {
     while (uart_is_readable(UART_ID))
     {
         uint8_t ch = uart_getc(UART_ID);
+        bool not_for_us = upd_rx_char(ch);
 
         if (uart_buf_pos < UART_BUF_SIZE - 1)
         {
@@ -138,7 +171,10 @@ void on_uart_rx()
         if (ch == '\n' || uart_buf_pos >= UART_BUF_SIZE - 1)
         {
             uart_buf[uart_buf_pos] = '\0';
-            on_uart_line(uart_buf);
+            if (!not_for_us)
+            {
+                on_uart_line(uart_buf);
+            }
             uart_buf_pos = 0;
         }
     }
@@ -146,14 +182,18 @@ void on_uart_rx()
 
 static ina219_handle_t ina219;
 
+// A sensor or bus that does not answer must not stop the main loop (update commands
+// and the transfer timeout run there). A transfer takes well under 1 ms.
+#define INA219_I2C_TIMEOUT_US 20000
+
 uint8_t ina219_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) {
     printf("ina219: i2c read %d bytes from reg 0x%02x addr %d\n", len, reg, addr);
-    int ret = i2c_write_blocking(i2c0, addr, &reg, 1, true);
+    int ret = i2c_write_timeout_us(i2c0, addr, &reg, 1, true, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         printf("ina219: i2c write failed with error %d\n", ret);
         return 1;
     }
-    ret = i2c_read_blocking(i2c0, addr, buf, len, false);
+    ret = i2c_read_timeout_us(i2c0, addr, buf, len, false, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         printf("ina219: i2c read failed with error %d\n", ret);
         return 1;
@@ -165,7 +205,7 @@ uint8_t ina219_i2c_write(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) 
     uint8_t tmp_buf[len + 1];
     tmp_buf[0] = reg;
     memcpy(&tmp_buf[1], buf, len);
-    int ret = i2c_write_blocking(i2c0, addr, tmp_buf, len + 1, false);
+    int ret = i2c_write_timeout_us(i2c0, addr, tmp_buf, len + 1, false, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         return 1;
     }
@@ -186,6 +226,15 @@ uint8_t ina219_i2c_deinit() {
     return 0;
 }
 
+// The driver wants a debug print function that returns nothing
+void ina219_debug_print(const char *const fmt, ...) {
+    va_list args;
+
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
+}
+
 uint8_t power_init() {
     uint8_t res;
 
@@ -198,7 +247,7 @@ uint8_t power_init() {
     DRIVER_INA219_LINK_IIC_READ(&ina219, ina219_i2c_read);
     DRIVER_INA219_LINK_IIC_WRITE(&ina219, ina219_i2c_write);
     DRIVER_INA219_LINK_DELAY_MS(&ina219, sleep_ms);
-    DRIVER_INA219_LINK_DEBUG_PRINT(&ina219, printf);
+    DRIVER_INA219_LINK_DEBUG_PRINT(&ina219, ina219_debug_print);
 
 ina219_i2c_init();
     // Set I2C address
@@ -313,8 +362,71 @@ uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
     return 0;
 }
 
+// True if this firmware was started by an update and not by a reset: the power pin
+// is still driven by the firmware before. Any reset clears the output enable.
+static bool pwr_pin_held;
+
+// Runs in the place of runtime_init_early_resets of the SDK (which is not registered,
+// PICO_RUNTIME_SKIP_INIT_EARLY_RESETS in CMakeLists.txt). Same as there, but the pin
+// registers (IO_BANK0, PADS_BANK0) are left out of the reset while the power pin is held.
+static void pwr_keep_early_resets(void)
+{
+    uint32_t keep = RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS |
+                    RESETS_RESET_PLL_USB_BITS | RESETS_RESET_USBCTRL_BITS |
+                    RESETS_RESET_SYSCFG_BITS | RESETS_RESET_PLL_SYS_BITS;
+
+    pwr_pin_held = !(resets_hw->reset & (RESETS_RESET_IO_BANK0_BITS | RESETS_RESET_PADS_BANK0_BITS)) &&
+                   (sio_hw->gpio_oe & (1u << PWR_PIN)) &&
+                   gpio_get_function(PWR_PIN) == GPIO_FUNC_SIO;
+    if (pwr_pin_held)
+    {
+        keep |= RESETS_RESET_IO_BANK0_BITS | RESETS_RESET_PADS_BANK0_BITS;
+    }
+    reset_block_mask(~keep);
+    unreset_block_mask_wait_blocking(RESETS_RESET_BITS & ~(
+        RESETS_RESET_ADC_BITS | RESETS_RESET_RTC_BITS |
+        RESETS_RESET_SPI0_BITS | RESETS_RESET_SPI1_BITS |
+        RESETS_RESET_UART0_BITS | RESETS_RESET_UART1_BITS |
+        RESETS_RESET_USBCTRL_BITS));
+}
+
+PICO_RUNTIME_INIT_FUNC_HW(pwr_keep_early_resets, PICO_RUNTIME_INIT_EARLY_RESETS);
+
+// What this firmware says about itself in its update image. The updater and the first
+// stage refuse an image without it. It names the function above, so it cannot be
+// built without it; tools/check_image.py checks the rest in the build.
+_Static_assert(sizeof(JETKVM_VERSION) <= 16, "version string too long for the update image");
+static const upd_desc_t upd_desc __attribute__((section(".upd_desc"), used)) = {
+    UPD_DESC_MAGIC,
+    UPD_DESC_KEEPS_PWR,
+    pwr_keep_early_resets,
+    JETKVM_VERSION
+};
+
+// After a reset the pin gets its stored state, level first and then the driver.
+// After an update it is left as it is.
+static void power_pin_restore()
+{
+    flash_store_init();
+    if (pwr_pin_held)
+    {
+        return;
+    }
+    uint8_t restore_mode = get_restore_mode();
+    if (restore_mode == RESTORE_MODE_LAST_STATE){
+        uint8_t last_power_state = get_power_state();
+        gpio_put(PWR_PIN, last_power_state);
+    } else {
+        gpio_put(PWR_PIN, restore_mode);
+    }
+    gpio_set_dir(PWR_PIN, GPIO_OUT);
+    gpio_set_function(PWR_PIN, GPIO_FUNC_SIO);
+}
+
 int main()
 {
+    power_pin_restore();
+
     sleep_ms(1000);
 
     stdio_init_all();
@@ -340,18 +452,14 @@ int main()
     irq_set_enabled(UART_IRQ, true);
     uart_set_irq_enables(UART_ID, true, false);
 
-    gpio_init(PWR_PIN);
-    gpio_set_dir(PWR_PIN, GPIO_OUT);
-    
-    flash_store_init();
-    uint8_t restore_mode = get_restore_mode();
-    if (restore_mode == RESTORE_MODE_LAST_STATE){
-        uint8_t last_power_state = get_power_state();
-        gpio_put(PWR_PIN, last_power_state);
-    } else {
-        gpio_put(PWR_PIN, restore_mode);
+    // First start of a firmware that came over the UART: report, and only when the
+    // line is out clear the marker. A power cut in between sends it again.
+    if (upd_marker_pending())
+    {
+        uart_send_version();
+        uart_tx_wait_blocking(UART_ID);
+        upd_marker_clear();
     }
-    
 
     power_init();
 
@@ -380,6 +488,11 @@ int main()
             uart_puts(UART_ID, "Error reading INA219\n");
         }
 
-        sleep_ms(1000);
+        absolute_time_t next_reading = make_timeout_time_ms(1000);
+        while (!time_reached(next_reading))
+        {
+            upd_poll(to_ms_since_boot(get_absolute_time()));
+            sleep_ms(1);
+        }
     }
 }
