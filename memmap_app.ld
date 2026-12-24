@@ -45,9 +45,17 @@ SECTIONS
         LONG(1)
         LONG(0)
         LONG(0)
+        /* What the firmware says about itself (upd_desc in jetkvm-dc.c), then its size */
+        __upd_desc_start = .;
+        KEEP (*(.upd_desc))
+        __upd_desc_end = .;
+        LONG(__flash_binary_end - __flash_binary_start)
         FILL(0xff)
         . = ALIGN(256);
     } > FLASH
+
+    ASSERT(__upd_desc_end - __upd_desc_start == 28,
+        "ERROR: the firmware does not declare itself (upd_desc)")
 
     /* boot2 is part of the first stage */
     /DISCARD/ : {

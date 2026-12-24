@@ -2,8 +2,9 @@
 // the KVM side without a board. Speaks on stdin and stdout what the firmware speaks
 // on the UART: a reading every second, VERSION, and the update commands.
 //
-// upd_sim [--version V] [--flash-out FILE] [--drop-reply N[,COUNT]]
-//   --version     version the "new firmware" reports after UPD_APPLY (default 0.3.0)
+// upd_sim [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]
+//   --report-version  what is reported after UPD_APPLY, instead of the version that is
+//                     in the installed image (a device that did not take the update)
 //   --flash-out   write the whole flash to FILE at the end
 //   --drop-reply  do not send COUNT (default 1) update replies, starting with reply N (from 1)
 
@@ -17,8 +18,8 @@
 #include "../uart_update.h"
 #include "../update_image.h"
 
-static const char *version = "0.2.0";
-static const char *new_version = "0.3.0";
+static char version[17] = "0.2.0";
+static const char *report_version = NULL;
 static long drop_first = 0;
 static long drop_count = 0;
 static long replies = 0;
@@ -66,9 +67,9 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++)
     {
-        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--report-version") == 0 && i + 1 < argc)
         {
-            new_version = argv[++i];
+            report_version = argv[++i];
         }
         else if (strcmp(argv[i], "--flash-out") == 0 && i + 1 < argc)
         {
@@ -81,7 +82,7 @@ int main(int argc, char **argv)
         }
         else
         {
-            fprintf(stderr, "usage: upd_sim [--version V] [--flash-out FILE] [--drop-reply N[,COUNT]]\n");
+            fprintf(stderr, "usage: upd_sim [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]\n");
             return 2;
         }
     }
@@ -99,7 +100,7 @@ int main(int argc, char **argv)
                 break;
             }
             // As on_uart_rx() of the firmware
-            bool is_update = upd_rx_char(ch);
+            bool not_for_us = upd_rx_char(ch);
             if (pos < (int)sizeof(line) - 1)
             {
                 line[pos++] = ch;
@@ -107,7 +108,7 @@ int main(int argc, char **argv)
             if (ch == '\n' || pos >= (int)sizeof(line) - 1)
             {
                 line[pos] = '\0';
-                if (!is_update && strcmp(line, "VERSION\n") == 0)
+                if (!not_for_us && strcmp(line, "VERSION\n") == 0)
                 {
                     snprintf(msg, sizeof(msg), "EXTVER;jetkvm-dc;%s\n", version);
                     uart_puts(msg);
@@ -119,13 +120,15 @@ int main(int argc, char **argv)
         upd_poll(now_ms());
         if (started)
         {
-            // The new firmware starts
+            // The new firmware starts: it has the version that is in the installed image
             started = false;
-            version = new_version;
-            if (upd_boot_finish())
+            snprintf(version, sizeof(version), "%.16s",
+                     report_version ? report_version : (const char *)fake_flash + UPD_APP_OFFSET + UPD_DESC_VERSION);
+            if (upd_marker_pending())
             {
                 snprintf(msg, sizeof(msg), "EXTVER;jetkvm-dc;%s\n", version);
                 uart_puts(msg);
+                upd_marker_clear();
             }
         }
         if ((int32_t)(now_ms() - next_reading) >= 0)

@@ -9,6 +9,7 @@
 // Nothing in this file may call into flash: no library calls, no tables, no switch.
 
 #define MARK_SIZE 28
+#define MARK_TRIALS 32      // one bit is cleared for every start of a firmware not confirmed yet
 
 #define MARK_MAGIC 0x54534e49  // "INST", after the image magic
 
@@ -53,6 +54,18 @@ uint32_t UPD_RAMFUNC(upd_image_check)(uint32_t offs) {
         return 0;
     }
     if (!(pc & 1) || pc < slot + UPD_VTOR_OFFSET + 8 || pc >= slot + UPD_HEADER_SIZE + size) {
+        return 0;
+    }
+
+    // Firmware of this board, complete, and its start-up keeps the power pin
+    uint32_t keep = rd32(img + UPD_DESC_OFFSET + 8);
+    if (rd32(img + UPD_DESC_OFFSET) != UPD_DESC_MAGIC || !(rd32(img + UPD_DESC_OFFSET + 4) & UPD_DESC_KEEPS_PWR)) {
+        return 0;
+    }
+    if (!(keep & 1) || keep < slot + UPD_VTOR_OFFSET + 8 || keep >= slot + UPD_HEADER_SIZE + size) {
+        return 0;
+    }
+    if (rd32(img + UPD_DESC_SIZE) != size + UPD_HEADER_SIZE) {
         return 0;
     }
 
@@ -143,14 +156,32 @@ bool UPD_RAMFUNC(upd_install)(void) {
 }
 
 bool UPD_RAMFUNC(upd_boot_prepare)(void) {
-    if (upd_marker_pending() && upd_image_check(UPD_STAGE_OFFSET) && !slot_is_staged()) {
-        upd_install();
+    // Without the marker nothing is installed, whatever the staging area holds
+    if (upd_marker_pending() && upd_image_check(UPD_STAGE_OFFSET)) {
+        for (int tries = 0; tries < 3 && !slot_is_staged(); tries++) {
+            upd_install();
+        }
+        if (slot_is_staged()) {
+            // Installed, but the new firmware did not clear the marker yet. Count the
+            // starts: one that never gets that far must not be started for ever.
+            const uint8_t *mark = upd_flash_ptr(UPD_MARK_OFFSET);
+            uint8_t page[UPD_PAGE_SIZE];
+            uint8_t left = mark[MARK_TRIALS];
+            int trials = 0;
+            for (int i = 0; i < 8; i++) {
+                trials += !((left >> i) & 1);
+            }
+            if (trials >= UPD_TRIAL_MAX) {
+                return false;
+            }
+            for (int i = 0; i < UPD_PAGE_SIZE; i++) {
+                page[i] = 0xff;
+            }
+            page[MARK_TRIALS] = left & (uint8_t)(left - 1);
+            upd_flash_program(UPD_MARK_OFFSET, page);
+        }
     }
-    if (upd_image_check(UPD_APP_OFFSET)) {
-        return true;
-    }
-    // Nothing to start: a staged image is better than no firmware
-    return upd_install();
+    return upd_image_check(UPD_APP_OFFSET) != 0;
 }
 
 void UPD_RAMFUNC(upd_apply)(void) {

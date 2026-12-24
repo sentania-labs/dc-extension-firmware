@@ -11,7 +11,7 @@ enum {
 
 static const char *state_str[] = { "idle", "receiving", "verified" };
 
-static uint8_t state = UPD_IDLE;
+static volatile uint8_t state = UPD_IDLE;
 static uint32_t image_size;
 static uint32_t image_crc;
 static uint32_t next_offset;
@@ -23,6 +23,7 @@ static uint8_t page_buf[UPD_PAGE_SIZE];
 static char rx_buf[UPD_LINE_SIZE];
 static int rx_pos = 0;
 static bool rx_overflow = false;
+static bool rx_bad = false;
 static char line_buf[UPD_LINE_SIZE];
 static volatile bool line_ready = false;
 static bool line_overflow;
@@ -37,13 +38,19 @@ bool upd_rx_char(char ch)
     {
         rx_overflow = true;
     }
+    if (ch == '\0')
+    {
+        // Would end the line early for the string functions: such a line is no command
+        rx_bad = true;
+    }
 
     bool is_update = rx_pos >= 4 && memcmp(rx_buf, "UPD_", 4) == 0;
 
     if (ch == '\n')
     {
+        bool is_empty = rx_pos == 1 && !rx_overflow;
         // A command that arrives before the last one was run is dropped
-        if (is_update && !line_ready)
+        if (is_update && !rx_bad && !line_ready)
         {
             rx_buf[rx_overflow ? rx_pos : rx_pos - 1] = '\0';
             memcpy(line_buf, rx_buf, sizeof(line_buf));
@@ -52,8 +59,15 @@ bool upd_rx_char(char ch)
         }
         rx_pos = 0;
         rx_overflow = false;
+        rx_bad = false;
+        return is_update || is_empty;
     }
     return is_update;
+}
+
+bool upd_active(void)
+{
+    return state != UPD_IDLE;
 }
 
 static void reply_err(const char *code)
@@ -353,14 +367,4 @@ void upd_poll(uint32_t now_ms)
         on_update_line(line_buf, now_ms);
         line_ready = false;
     }
-}
-
-bool upd_boot_finish(void)
-{
-    if (!upd_marker_pending())
-    {
-        return false;
-    }
-    upd_marker_clear();
-    return true;
 }

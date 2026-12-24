@@ -60,6 +60,20 @@ static void put32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+// What the firmware does when it starts: report once after an install, then clear the marker
+static int reported = 0;
+
+static bool fw_start(void)
+{
+    if (!upd_marker_pending())
+    {
+        return false;
+    }
+    reported++;
+    upd_marker_clear();
+    return true;
+}
+
 static void seal_image(uint8_t *img, uint32_t size)
 {
     put32(img + 8, size - UPD_HEADER_SIZE);
@@ -76,6 +90,12 @@ static void make_image(uint8_t *img, uint32_t size, uint8_t fill)
     put32(img + 4, UPD_HEADER_VERSION);
     put32(img + UPD_VTOR_OFFSET, 0x20042000);
     put32(img + UPD_VTOR_OFFSET + 4, UPD_FLASH_BASE + UPD_APP_OFFSET + 0x1f7);
+    put32(img + UPD_DESC_OFFSET, UPD_DESC_MAGIC);
+    put32(img + UPD_DESC_OFFSET + 4, UPD_DESC_KEEPS_PWR);
+    put32(img + UPD_DESC_OFFSET + 8, UPD_FLASH_BASE + UPD_APP_OFFSET + 0x231);
+    memset(img + UPD_DESC_VERSION, 0, 16);
+    strcpy((char *)img + UPD_DESC_VERSION, "9.9.9");
+    put32(img + UPD_DESC_SIZE, size);
     seal_image(img, size);
 }
 
@@ -97,7 +117,9 @@ static void setup(uint32_t seed)
     memcpy(fake_flash + 512 * 1024, settings, sizeof(settings));
 
     state = UPD_IDLE;
+    reported = 0;
     rx_pos = 0;
+    rx_bad = false;
     rx_overflow = false;
     line_ready = false;
     sent[0] = '\0';
@@ -138,11 +160,12 @@ static const char *cmd(const char *line)
     char buf[1024];
     snprintf(buf, sizeof(buf), "%s\n", line);
     sent[0] = '\0';
-    // The KVM sends an empty line in front of every command
-    if (feed("\n"))
+    // The KVM sends an empty line in front of every command. It is not for the
+    // stock command handling (which would log it to USB from the interrupt).
+    if (!feed("\n"))
     {
         failures++;
-        printf("FAIL empty line taken as update line\n");
+        printf("FAIL empty line left to the stock command handling\n");
     }
     feed(buf);
     upd_poll(now);
@@ -270,7 +293,8 @@ static void test_lines(void)
     // Lines of the stock firmware are not taken
     CHECK(!feed("PWR_ON\n"));
     CHECK(!feed("VERSION\n"));
-    CHECK(!feed("\n"));
+    CHECK(!feed("\r\n"));
+    CHECK(!feed(" \n"));
     CHECK(!feed("UPD\n"));
     CHECK(!feed("XUPD_INFO\n"));
     upd_poll(now);
@@ -312,12 +336,30 @@ static void test_lines(void)
 
     // Empty lines in front of a command, as the KVM sends them, and in a row
     sent_count = 0;
-    CHECK(!feed("\n") && feed("UPD_INFO\n"));
+    CHECK(feed("\n") && feed("UPD_INFO\n"));
     upd_poll(now);
     CHECK(sent_count == 1 && strcmp(sent, "UPD;INFO;1;491520;192;receiving\n") == 0);
-    CHECK(!feed("\n\n\n") && feed("UPD_INFO\n") && !feed("\n"));
+    CHECK(feed("\n\n\n") && feed("UPD_INFO\n") && feed("\n"));
     upd_poll(now);
     CHECK(sent_count == 2);
+    CHECK(!feed("PWR_ON\n") && feed("\n") && !feed("PWR_OFF\n"));
+
+    // A zero character in a line: no command, whatever is in front of it
+    static const char with_nul[] = "UPD_INFO\0trailing\n";
+    static const char abort_nul[] = "UPD_ABORT\0\n";
+    sent_count = 0;
+    for (size_t i = 0; i < sizeof(with_nul) - 1; i++)
+    {
+        upd_rx_char(with_nul[i]);
+    }
+    upd_poll(now);
+    for (size_t i = 0; i < sizeof(abort_nul) - 1; i++)
+    {
+        upd_rx_char(abort_nul[i]);
+    }
+    upd_poll(now);
+    CHECK(sent_count == 0);
+    CHECK(strcmp(cmd("UPD_INFO"), "UPD;INFO;1;491520;192;receiving\n") == 0);
 
     // Unknown update commands get no reply, like unknown lines in the stock firmware
     CHECK(strcmp(cmd("UPD_FOO"), "") == 0);
@@ -434,6 +476,13 @@ static void test_offsets(void)
 
 static void test_states(void)
 {
+    setup(4);
+    // upd_active(): from UPD_BEGIN until the transfer is over, the interrupt stays quiet then
+    CHECK(!upd_active());
+    CHECK(strcmp(begin(new_img, new_size), "UPD;OK;0\n") == 0 && upd_active());
+    CHECK(strcmp(cmd("UPD_ABORT"), "UPD;OK;ABORTED\n") == 0 && !upd_active());
+    CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0 && upd_active());
+    CHECK(strcmp(cmd("UPD_APPLY"), "UPD;OK;APPLYING\n") == 0 && !upd_active());
     setup(4);
     CHECK(strcmp(data(new_img, 0, 10), "UPD;ERR;state\n") == 0);
     CHECK(strcmp(cmd("UPD_END"), "UPD;ERR;state\n") == 0);
@@ -553,9 +602,56 @@ static void test_refused_images(void)
         seal_image(img, new_size);
         CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
     }
+    // Not the firmware of this board, or one that does not say that its start-up keeps
+    // the power pin: any RP2040 program linked for the slot looks like this
+    setup(5);
+    memcpy(img, new_img, new_size);
+    memset(img + UPD_DESC_OFFSET, 0xff, 0x30 - UPD_DESC_OFFSET);
+    seal_image(img, new_size);
+    CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
+    setup(5);
+    memcpy(img, new_img, new_size);
+    put32(img + UPD_DESC_OFFSET, UPD_DESC_MAGIC ^ 0x01000000);
+    seal_image(img, new_size);
+    CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
+    setup(5);
+    memcpy(img, new_img, new_size);
+    put32(img + UPD_DESC_OFFSET + 4, 0);
+    seal_image(img, new_size);
+    CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
+    static const uint32_t bad_keep[] = { 0, 0xffffffff, 0x10000231, 0x10008230, 0x10008000 + NEW_MAX + 1, 0x20000231 };
+    for (unsigned i = 0; i < sizeof(bad_keep) / sizeof(bad_keep[0]); i++)
+    {
+        setup(5);
+        memcpy(img, new_img, new_size);
+        put32(img + UPD_DESC_OFFSET + 8, bad_keep[i]);
+        seal_image(img, new_size);
+        CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
+    }
+
+    // A binary that was cut off before it was packaged: header and crc fit the short
+    // file, the vectors are still in range, but the image says how long it was linked
+    setup(5);
+    memcpy(img, new_img, new_size);
+    seal_image(img, new_size - 2000);
+    CHECK(strcmp(send_image(img, new_size - 2000), "UPD;ERR;image\n") == 0);
+    setup(5);
+    memcpy(img, new_img, new_size);
+    put32(img + UPD_DESC_SIZE, new_size + 4);
+    seal_image(img, new_size);
+    CHECK(strcmp(send_image(img, new_size), "UPD;ERR;image\n") == 0);
     CHECK(apply_calls == 0 && slot_is(old_img, OLD_SIZE) && rest_untouched() && !upd_marker_pending());
 
+    // The first stage uses the same check: such an image in the slot is not started
+    setup(5);
+    memcpy(img, new_img, new_size);
+    put32(img + UPD_DESC_OFFSET + 4, 0);
+    seal_image(img, new_size);
+    memcpy(fake_flash + UPD_APP_OFFSET, img, new_size);
+    CHECK(!upd_boot_prepare() && fake_ops == 0);
+
     // The good one still goes through after all that
+    setup(5);
     CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0);
 }
 
@@ -617,6 +713,22 @@ static void test_flash_error(void)
     apply_for_real = true;
     upd_apply();
     CHECK(start_calls == 0 && fake_ops > 0 && slot_is(old_img, OLD_SIZE) && !upd_marker_pending());
+
+    // A file that was received in full but refused at UPD_END (crc announced wrong) is
+    // never installed, also not when the firmware slot goes bad later
+    setup(7);
+    char line[64];
+    snprintf(line, sizeof(line), "UPD_BEGIN;%u;%08x", new_size, upd_crc32(0, new_img, new_size) ^ 1);
+    CHECK(strcmp(cmd(line), "UPD;OK;0\n") == 0);
+    for (uint32_t offset = 0; offset < new_size; offset += 192)
+    {
+        data(new_img, offset, new_size - offset < 192 ? (int)(new_size - offset) : 192);
+    }
+    CHECK(strcmp(cmd("UPD_END"), "UPD;ERR;crc\n") == 0);
+    CHECK(upd_image_check(UPD_STAGE_OFFSET) == new_size);       // the bytes are a whole image
+    fake_flash[UPD_APP_OFFSET + 4000] ^= 1;
+    long ops = fake_ops;
+    CHECK(!upd_boot_prepare() && fake_ops == ops && !slot_is(new_img, new_size));
 }
 
 static void test_first_stage(void)
@@ -634,13 +746,82 @@ static void test_first_stage(void)
     upd_marker_set();
     CHECK(upd_marker_pending());
     CHECK(upd_boot_prepare() && slot_is(new_img, new_size) && rest_untouched());
-    // Again (the firmware did not clear the marker yet): nothing is written
+    // The new firmware reports, clears the marker, and does not report again
+    CHECK(fw_start());
+    CHECK(!upd_marker_pending() && !fw_start() && reported == 1);
     ops = fake_ops;
-    CHECK(upd_boot_prepare() && fake_ops == ops);
-    // The new firmware clears the marker and reports once
-    CHECK(upd_boot_finish());
-    CHECK(!upd_marker_pending() && !upd_boot_finish());
+    CHECK(upd_boot_prepare() && fake_ops == ops && slot_is(new_img, new_size));
+
+    // Power is lost after the report went out and before the marker is cleared (the
+    // firmware clears it after the line, not before): the next start reports again
+    setup(8);
+    memcpy(fake_flash + UPD_STAGE_OFFSET, new_img, new_size);
+    upd_marker_set();
     CHECK(upd_boot_prepare() && slot_is(new_img, new_size));
+    CHECK(upd_marker_pending());
+    reported++;                             // line out, power lost
+    CHECK(upd_boot_prepare() && fw_start() && reported == 2);
+    CHECK(upd_boot_prepare() && !fw_start() && reported == 2);
+
+    // A new firmware that never clears the marker (it does not get that far) is
+    // started UPD_TRIAL_MAX times by the first stage, then no more
+    setup(8);
+    memcpy(fake_flash + UPD_STAGE_OFFSET, new_img, new_size);
+    upd_marker_set();
+    for (int i = 0; i < UPD_TRIAL_MAX; i++)
+    {
+        CHECK(upd_boot_prepare() && slot_is(new_img, new_size));
+    }
+    ops = fake_ops;
+    CHECK(!upd_boot_prepare() && !upd_boot_prepare() && fake_ops == ops);
+    CHECK(rest_untouched() && slot_is(new_img, new_size));
+    // One that does clear it is started for ever, and nothing is written for that
+    setup(8);
+    memcpy(fake_flash + UPD_STAGE_OFFSET, new_img, new_size);
+    upd_marker_set();
+    for (int i = 0; i < UPD_TRIAL_MAX - 1; i++)
+    {
+        CHECK(upd_boot_prepare());
+    }
+    CHECK(fw_start());
+    ops = fake_ops;
+    for (int i = 0; i < 3 * UPD_TRIAL_MAX; i++)
+    {
+        CHECK(upd_boot_prepare());
+    }
+    CHECK(fake_ops == ops);
+    // The next update starts counting again
+    make_image(new_img, new_size, 0x21);
+    CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0);
+    upd_marker_set();
+    for (int i = 0; i < UPD_TRIAL_MAX; i++)
+    {
+        CHECK(upd_boot_prepare() && slot_is(new_img, new_size));
+    }
+    CHECK(!upd_boot_prepare());
+
+    // A hand flash wins. Install interrupted (marker set, staged image good, slot half
+    // written), then the .uf2 is flashed: slot rewritten, marker sector and the first
+    // sector of the staging area erased, as tools/mkupd.py puts it into the .uf2.
+    for (int trials = 0; trials <= UPD_TRIAL_MAX; trials += UPD_TRIAL_MAX)
+    {
+        setup(8);
+        memcpy(fake_flash + UPD_STAGE_OFFSET, new_img, new_size);
+        upd_marker_set();
+        memcpy(fake_flash + UPD_APP_OFFSET, new_img, 5000);
+        for (int i = 0; i < trials; i++)        // or: installed, and never confirmed
+        {
+            upd_boot_prepare();
+        }
+        CHECK(trials == 0 || !upd_boot_prepare());
+        memset(fake_flash + UPD_APP_OFFSET, 0xff, 12288);
+        memcpy(fake_flash + UPD_APP_OFFSET, old_img, OLD_SIZE);
+        memset(fake_flash + UPD_MARK_OFFSET, 0xff, UPD_SECTOR_SIZE);
+        memset(fake_flash + UPD_STAGE_OFFSET, 0xff, UPD_SECTOR_SIZE);
+        ops = fake_ops;
+        CHECK(upd_boot_prepare() && fake_ops == ops && slot_is(old_img, OLD_SIZE) && !fw_start());
+        CHECK(rest_untouched());
+    }
 
     // A marker that was only written in part is no marker
     for (int len = 0; len < 28; len++)
@@ -656,7 +837,7 @@ static void test_first_stage(void)
         memcpy(fake_flash + UPD_MARK_OFFSET, part, UPD_PAGE_SIZE);
         ops = fake_ops;
         CHECK(!upd_marker_pending());
-        CHECK(upd_boot_prepare() && fake_ops == ops && slot_is(old_img, OLD_SIZE) && !upd_boot_finish());
+        CHECK(upd_boot_prepare() && fake_ops == ops && slot_is(old_img, OLD_SIZE) && !fw_start());
     }
 
     // Marker for another image than the staged one does nothing
@@ -676,11 +857,12 @@ static void test_first_stage(void)
     ops = fake_ops;
     CHECK(upd_boot_prepare() && fake_ops == ops && slot_is(old_img, OLD_SIZE));
 
-    // Firmware damaged, staged image good: it is installed even without marker
+    // Firmware damaged, staged image good, no marker: nobody asked for that image to
+    // be installed, so it is not. The first stage waits for a hand flash.
     setup(8);
     memcpy(fake_flash + UPD_STAGE_OFFSET, new_img, new_size);
     fake_flash[UPD_APP_OFFSET + 4000] ^= 1;
-    CHECK(upd_boot_prepare() && slot_is(new_img, new_size));
+    CHECK(!upd_boot_prepare() && fake_ops == 0 && !slot_is(new_img, new_size));
 
     // Nothing to start
     setup(8);
@@ -697,11 +879,11 @@ static void test_first_stage(void)
     {
         fake_flash[i] = (uint8_t)(i * 13);
     }
-    CHECK(upd_boot_prepare() && fake_ops == 0 && !upd_boot_finish());
+    CHECK(upd_boot_prepare() && fake_ops == 0 && !fw_start());
     CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0);
     apply_for_real = true;
     CHECK(strcmp(cmd("UPD_APPLY"), "UPD;OK;APPLYING\n") == 0);
-    CHECK(start_calls == 1 && slot_is(new_img, new_size) && rest_untouched() && upd_boot_finish());
+    CHECK(start_calls == 1 && slot_is(new_img, new_size) && rest_untouched() && fw_start());
 }
 
 // After a power loss: the first stage runs, itself losing power at every one of its
@@ -737,7 +919,7 @@ static void check_boots(const uint8_t *snapshot, bool may_be_old, bool may_be_ne
         fake_cut_at = ops;
         if (setjmp(fake_power_loss) == 0)
         {
-            upd_boot_finish();
+            fw_start();
         }
         fake_cut_at = -1;
         CHECK(upd_boot_prepare() && slot_is(is_old ? old_img : new_img, is_old ? OLD_SIZE : new_size));
@@ -822,7 +1004,7 @@ static void test_settings(void)
     CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0);
     apply_for_real = true;
     cmd("UPD_APPLY");
-    CHECK(start_calls == 1 && upd_boot_finish());
+    CHECK(start_calls == 1 && fw_start());
     flash_store_init();
     CHECK(get_power_state() == POWER_ON && get_restore_mode() == RESTORE_MODE_LAST_STATE);
 

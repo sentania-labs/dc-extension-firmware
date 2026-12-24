@@ -19,6 +19,7 @@ import zlib
 
 RETRIES = 3
 VERSION_TIMEOUT = 30.0
+DESC_VERSION = 0x1c     # version in the image, 16 characters
 
 
 class Link:
@@ -95,6 +96,7 @@ def main():
 
     with open(args.image, "rb") as f:
         image = f.read()
+    expected = image[DESC_VERSION:DESC_VERSION + 16].split(b"\0")[0].decode(errors="replace")
 
     sim = None
     if args.port:
@@ -140,9 +142,14 @@ def main():
         reply = link.reply("UPD;", args.timeout)
         if reply != "UPD;OK;APPLYING":
             fail(link, "UPD_APPLY: %s" % reply)
+        # Nothing is sent until the new firmware reports itself. Success is a well-formed
+        # line with the version of the image that was sent, nothing else.
         version = link.reply("EXTVER;", VERSION_TIMEOUT)
         if version is None:
             sys.exit("update failed: no EXTVER line within %d s" % VERSION_TIMEOUT)
+        fields = version.split(";")
+        if len(fields) != 3 or fields[2] != expected:
+            sys.exit("update failed: the extension reports '%s', the image is version %s" % (version, expected))
         print("running: " + version)
 
 

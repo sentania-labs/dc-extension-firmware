@@ -12,8 +12,9 @@ permissions:
   contents: read
 
 env:
-  # pico-sdk 2.3.1. The start-up code of the firmware replaces a function of the SDK
-  # (runtime_init_early_resets), check it against the SDK before changing the version.
+  # pico-sdk 2.3.1. The firmware runs its own early resets in the place of those of the
+  # SDK (pwr_keep_early_resets in jetkvm-dc.c), check them against the SDK before
+  # changing the version.
   PICO_SDK_REF: 079c6f39023649b154152db30f1d781e884879bc
 
 jobs:

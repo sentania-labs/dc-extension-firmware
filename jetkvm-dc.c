@@ -7,6 +7,7 @@
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
 #include "hardware/resets.h"
+#include "pico/runtime_init.h"
 #include "hardware/sync.h"
 #include "driver_ina219.h"
 #include "flash_store.h"
@@ -107,14 +108,24 @@ void uart_send_version() {
 
 void on_uart_line(const char *line)
 {
-    printf("UART LINE: %s\n", line);
+    // No output to USB from the interrupt while an update is received: it can wait
+    // for the host, and the UART receive FIFO overflows meanwhile
+    bool quiet = upd_active();
+
+    if (!quiet) {
+        printf("UART LINE: %s\n", line);
+    }
     if (strcmp(line, "PWR_ON\n") == 0) {
         set_power_pin(1);
-        printf("Power ON\n");
+        if (!quiet) {
+            printf("Power ON\n");
+        }
     }
     else if (strcmp(line, "PWR_OFF\n") == 0) {
         set_power_pin(0);
-        printf("Power OFF\n");
+        if (!quiet) {
+            printf("Power OFF\n");
+        }
     }
     else if (strcmp(line, "RESTORE_MODE_OFF\n") == 0) {
         set_restore_mode(RESTORE_MODE_OFF);
@@ -149,7 +160,7 @@ void on_uart_rx()
     while (uart_is_readable(UART_ID))
     {
         uint8_t ch = uart_getc(UART_ID);
-        bool is_update = upd_rx_char(ch);
+        bool not_for_us = upd_rx_char(ch);
 
         if (uart_buf_pos < UART_BUF_SIZE - 1)
         {
@@ -159,7 +170,7 @@ void on_uart_rx()
         if (ch == '\n' || uart_buf_pos >= UART_BUF_SIZE - 1)
         {
             uart_buf[uart_buf_pos] = '\0';
-            if (!is_update)
+            if (!not_for_us)
             {
                 on_uart_line(uart_buf);
             }
@@ -170,14 +181,18 @@ void on_uart_rx()
 
 static ina219_handle_t ina219;
 
+// A sensor or bus that does not answer must not stop the main loop (update commands
+// and the transfer timeout run there). A transfer takes well under 1 ms.
+#define INA219_I2C_TIMEOUT_US 20000
+
 uint8_t ina219_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) {
     printf("ina219: i2c read %d bytes from reg 0x%02x addr %d\n", len, reg, addr);
-    int ret = i2c_write_blocking(i2c0, addr, &reg, 1, true);
+    int ret = i2c_write_timeout_us(i2c0, addr, &reg, 1, true, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         printf("ina219: i2c write failed with error %d\n", ret);
         return 1;
     }
-    ret = i2c_read_blocking(i2c0, addr, buf, len, false);
+    ret = i2c_read_timeout_us(i2c0, addr, buf, len, false, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         printf("ina219: i2c read failed with error %d\n", ret);
         return 1;
@@ -189,7 +204,7 @@ uint8_t ina219_i2c_write(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) 
     uint8_t tmp_buf[len + 1];
     tmp_buf[0] = reg;
     memcpy(&tmp_buf[1], buf, len);
-    int ret = i2c_write_blocking(i2c0, addr, tmp_buf, len + 1, false);
+    int ret = i2c_write_timeout_us(i2c0, addr, tmp_buf, len + 1, false, INA219_I2C_TIMEOUT_US);
     if (ret < 0) {
         return 1;
     }
@@ -341,9 +356,10 @@ uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
 // is still driven by the firmware before. Any reset clears the output enable.
 static bool pwr_pin_held;
 
-// Replaces the weak function of the SDK. Same as there, but the pin registers
-// (IO_BANK0, PADS_BANK0) are left out of the reset while the power pin is held.
-void runtime_init_early_resets(void)
+// Runs in the place of runtime_init_early_resets of the SDK (which is not registered,
+// PICO_RUNTIME_SKIP_INIT_EARLY_RESETS in CMakeLists.txt). Same as there, but the pin
+// registers (IO_BANK0, PADS_BANK0) are left out of the reset while the power pin is held.
+static void pwr_keep_early_resets(void)
 {
     uint32_t keep = RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS |
                     RESETS_RESET_PLL_USB_BITS | RESETS_RESET_USBCTRL_BITS |
@@ -363,6 +379,19 @@ void runtime_init_early_resets(void)
         RESETS_RESET_UART0_BITS | RESETS_RESET_UART1_BITS |
         RESETS_RESET_USBCTRL_BITS));
 }
+
+PICO_RUNTIME_INIT_FUNC_HW(pwr_keep_early_resets, PICO_RUNTIME_INIT_EARLY_RESETS);
+
+// What this firmware says about itself in its update image. The updater and the first
+// stage refuse an image without it. It names the function above, so it cannot be
+// built without it; tools/check_image.py checks the rest in the build.
+_Static_assert(sizeof(JETKVM_VERSION) <= 16, "version string too long for the update image");
+static const upd_desc_t upd_desc __attribute__((section(".upd_desc"), used)) = {
+    UPD_DESC_MAGIC,
+    UPD_DESC_KEEPS_PWR,
+    pwr_keep_early_resets,
+    JETKVM_VERSION
+};
 
 // After a reset the pin gets its stored state, level first and then the driver.
 // After an update it is left as it is.
@@ -413,10 +442,13 @@ int main()
     irq_set_enabled(UART_IRQ, true);
     uart_set_irq_enables(UART_ID, true, false);
 
-    // First start of a firmware that came over the UART
-    if (upd_boot_finish())
+    // First start of a firmware that came over the UART: report, and only when the
+    // line is out clear the marker. A power cut in between sends it again.
+    if (upd_marker_pending())
     {
         uart_send_version();
+        uart_tx_wait_blocking(UART_ID);
+        upd_marker_clear();
     }
 
     power_init();
