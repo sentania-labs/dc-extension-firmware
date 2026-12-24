@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "pico/stdlib.h"
@@ -225,6 +226,15 @@ uint8_t ina219_i2c_deinit() {
     return 0;
 }
 
+// The driver wants a debug print function that returns nothing
+void ina219_debug_print(const char *const fmt, ...) {
+    va_list args;
+
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
+}
+
 uint8_t power_init() {
     uint8_t res;
 
@@ -237,7 +247,7 @@ uint8_t power_init() {
     DRIVER_INA219_LINK_IIC_READ(&ina219, ina219_i2c_read);
     DRIVER_INA219_LINK_IIC_WRITE(&ina219, ina219_i2c_write);
     DRIVER_INA219_LINK_DELAY_MS(&ina219, sleep_ms);
-    DRIVER_INA219_LINK_DEBUG_PRINT(&ina219, printf);
+    DRIVER_INA219_LINK_DEBUG_PRINT(&ina219, ina219_debug_print);
 
 ina219_i2c_init();
     // Set I2C address

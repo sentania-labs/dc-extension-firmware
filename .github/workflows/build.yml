@@ -19,7 +19,12 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 has gcc-arm-none-eabi 13.2.rel1 (gcc 13.2.1), the compiler this
+    # firmware was built and checked with. The start-up code that keeps the power pin
+    # through an update (pwr_keep_early_resets) and the code that installs from RAM
+    # depend on what the toolchain and its libraries generate, so the runner is not
+    # left to move with ubuntu-latest. Run the checks again before changing it.
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout code
