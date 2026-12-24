@@ -5,20 +5,29 @@ on:
     branches:
       - dev
       - main
+  pull_request:
   workflow_dispatch:
-  pull_request_review:
-    types: [submitted]
+
+permissions:
+  contents: read
+
+env:
+  # pico-sdk 2.3.1. The start-up code of the firmware replaces a function of the SDK
+  # (runtime_init_early_resets), check it against the SDK before changing the version.
+  PICO_SDK_REF: 079c6f39023649b154152db30f1d781e884879bc
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request_review' || github.event.review.state == 'approved'
-    
+
     steps:
     - name: Checkout code
-      uses: actions/checkout@v5
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
       with:
         submodules: recursive
+
+    - name: Host tests
+      run: make -C test
 
     - name: Set up Pico SDK
       run: |
@@ -32,26 +41,31 @@ jobs:
 
         # Download and set up Pico SDK
         cd $HOME
-        git clone https://github.com/raspberrypi/pico-sdk.git
+        git init pico-sdk
         cd pico-sdk
-        git submodule update --init
+        git fetch --depth 1 https://github.com/raspberrypi/pico-sdk.git $PICO_SDK_REF
+        git checkout FETCH_HEAD
+        git submodule update --init --depth 1 lib/tinyusb
 
         echo "PICO_SDK_PATH=$HOME/pico-sdk" >> $GITHUB_ENV
 
     - name: Build firmware
       run: |
-        cmake . -DPICO_SDK_PATH=$PICO_SDK_PATH
-        make -j$(nproc)
+        cmake -B build -DPICO_SDK_PATH=$PICO_SDK_PATH
+        make -C build -j$(nproc)
 
     - name: Verify build artifacts
       run: |
         echo "Build artifacts:"
-        find . -name "*.uf2" -o -name "*.bin" -o -name "*.elf" -o -name "*.hex" | head -10
+        ls -l build/jetkvm-dc-*.uf2 build/jetkvm-dc-*.upd
+        sha256sum build/jetkvm-dc-*.uf2 build/jetkvm-dc-*.upd
 
     - name: Upload build artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: jetkvm-dc-extension-${{ github.sha }}.uf2
+        name: jetkvm-dc-extension-${{ github.sha }}
         path: |
-          *.uf2
+          build/jetkvm-dc-*.uf2
+          build/jetkvm-dc-*.upd
+        if-no-files-found: error
         retention-days: 30

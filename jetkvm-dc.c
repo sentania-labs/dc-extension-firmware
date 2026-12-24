@@ -1,12 +1,17 @@
 #include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "pico/binary_info.h"
 #include "hardware/watchdog.h"
 #include "hardware/uart.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
+#include "hardware/resets.h"
+#include "hardware/sync.h"
 #include "driver_ina219.h"
 #include "flash_store.h"
+#include "uart_update.h"
+#include "update_image.h"
 
 #define UART_ID uart0
 #define BAUD_RATE 115200
@@ -124,11 +129,27 @@ void on_uart_line(const char *line)
     }
 }
 
+void upd_send(const char *line)
+{
+    uart_puts(UART_ID, line);
+}
+
+// Installs the staged firmware and starts it. The power pin is not touched and
+// nothing may interrupt: the interrupt handlers are in the flash that is rewritten.
+void upd_apply_staged()
+{
+    uart_tx_wait_blocking(UART_ID);
+    uint32_t ints = save_and_disable_interrupts();
+    upd_apply();
+    restore_interrupts(ints);
+}
+
 void on_uart_rx()
 {
     while (uart_is_readable(UART_ID))
     {
         uint8_t ch = uart_getc(UART_ID);
+        bool is_update = upd_rx_char(ch);
 
         if (uart_buf_pos < UART_BUF_SIZE - 1)
         {
@@ -138,7 +159,10 @@ void on_uart_rx()
         if (ch == '\n' || uart_buf_pos >= UART_BUF_SIZE - 1)
         {
             uart_buf[uart_buf_pos] = '\0';
-            on_uart_line(uart_buf);
+            if (!is_update)
+            {
+                on_uart_line(uart_buf);
+            }
             uart_buf_pos = 0;
         }
     }
@@ -313,8 +337,57 @@ uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
     return 0;
 }
 
+// True if this firmware was started by an update and not by a reset: the power pin
+// is still driven by the firmware before. Any reset clears the output enable.
+static bool pwr_pin_held;
+
+// Replaces the weak function of the SDK. Same as there, but the pin registers
+// (IO_BANK0, PADS_BANK0) are left out of the reset while the power pin is held.
+void runtime_init_early_resets(void)
+{
+    uint32_t keep = RESETS_RESET_IO_QSPI_BITS | RESETS_RESET_PADS_QSPI_BITS |
+                    RESETS_RESET_PLL_USB_BITS | RESETS_RESET_USBCTRL_BITS |
+                    RESETS_RESET_SYSCFG_BITS | RESETS_RESET_PLL_SYS_BITS;
+
+    pwr_pin_held = !(resets_hw->reset & (RESETS_RESET_IO_BANK0_BITS | RESETS_RESET_PADS_BANK0_BITS)) &&
+                   (sio_hw->gpio_oe & (1u << PWR_PIN)) &&
+                   gpio_get_function(PWR_PIN) == GPIO_FUNC_SIO;
+    if (pwr_pin_held)
+    {
+        keep |= RESETS_RESET_IO_BANK0_BITS | RESETS_RESET_PADS_BANK0_BITS;
+    }
+    reset_block_mask(~keep);
+    unreset_block_mask_wait_blocking(RESETS_RESET_BITS & ~(
+        RESETS_RESET_ADC_BITS | RESETS_RESET_RTC_BITS |
+        RESETS_RESET_SPI0_BITS | RESETS_RESET_SPI1_BITS |
+        RESETS_RESET_UART0_BITS | RESETS_RESET_UART1_BITS |
+        RESETS_RESET_USBCTRL_BITS));
+}
+
+// After a reset the pin gets its stored state, level first and then the driver.
+// After an update it is left as it is.
+static void power_pin_restore()
+{
+    flash_store_init();
+    if (pwr_pin_held)
+    {
+        return;
+    }
+    uint8_t restore_mode = get_restore_mode();
+    if (restore_mode == RESTORE_MODE_LAST_STATE){
+        uint8_t last_power_state = get_power_state();
+        gpio_put(PWR_PIN, last_power_state);
+    } else {
+        gpio_put(PWR_PIN, restore_mode);
+    }
+    gpio_set_dir(PWR_PIN, GPIO_OUT);
+    gpio_set_function(PWR_PIN, GPIO_FUNC_SIO);
+}
+
 int main()
 {
+    power_pin_restore();
+
     sleep_ms(1000);
 
     stdio_init_all();
@@ -340,18 +413,11 @@ int main()
     irq_set_enabled(UART_IRQ, true);
     uart_set_irq_enables(UART_ID, true, false);
 
-    gpio_init(PWR_PIN);
-    gpio_set_dir(PWR_PIN, GPIO_OUT);
-    
-    flash_store_init();
-    uint8_t restore_mode = get_restore_mode();
-    if (restore_mode == RESTORE_MODE_LAST_STATE){
-        uint8_t last_power_state = get_power_state();
-        gpio_put(PWR_PIN, last_power_state);
-    } else {
-        gpio_put(PWR_PIN, restore_mode);
+    // First start of a firmware that came over the UART
+    if (upd_boot_finish())
+    {
+        uart_send_version();
     }
-    
 
     power_init();
 
@@ -380,6 +446,11 @@ int main()
             uart_puts(UART_ID, "Error reading INA219\n");
         }
 
-        sleep_ms(1000);
+        absolute_time_t next_reading = make_timeout_time_ms(1000);
+        while (!time_reached(next_reading))
+        {
+            upd_poll(to_ms_since_boot(get_absolute_time()));
+            sleep_ms(1);
+        }
     }
 }
