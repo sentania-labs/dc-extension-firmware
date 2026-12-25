@@ -460,8 +460,8 @@ PICO_RUNTIME_INIT_FUNC_HW(pwr_keep_early_resets, PICO_RUNTIME_INIT_EARLY_RESETS)
 // stage refuse an image without it. It names the function above, so it cannot be
 // built without it; tools/check_image.py checks the rest in the build.
 // The version field in the descriptor has 16 characters and cannot grow (the first stage
-// of boards in use reads what is behind it). A development build has a longer version: it
-// says "x.y.z-dev" there, and in full in the field behind the descriptor.
+// of boards in use reads what is behind it). A version with a time is longer: it says
+// "x.y.z-dev" there, and is in full in the field behind the descriptor.
 _Static_assert(sizeof(JETKVM_DESC_VERSION) <= 16, "version string too long for the update image");
 _Static_assert(sizeof(JETKVM_VERSION) <= 32, "version string too long for the update image");
 static const upd_desc_t upd_desc __attribute__((section(".upd_desc"), used)) = {

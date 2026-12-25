@@ -27,18 +27,20 @@ set(PICO_BOARD pico CACHE STRING "Board type")
 
 # The .uf2 is made by tools/mkupd.py (first stage + firmware), picotool is not needed
 set(PICO_NO_PICOTOOL 1)
-# The release version. CI adds "-dev<UTC yyyymmddHHMM>" to a build that is not a version tag:
-#   cmake -DJETKVM_VERSION_SUFFIX=-dev202601311200
-set(JETKVM_VERSION 0.4.0)
-set(JETKVM_VERSION_SUFFIX "" CACHE STRING "Added to the version of a development build")
-if (NOT JETKVM_VERSION_SUFFIX MATCHES "^(-dev[0-9]+)?$")
+# The version of the stock firmware this one is based on. Every build adds a tag, the plain
+# version is the stock firmware. CI: -DJETKVM_VERSION_SUFFIX=-dev<UTC yyyymmddHHMM>
+set(JETKVM_VERSION 0.2.0)
+set(JETKVM_VERSION_SUFFIX "-dev0" CACHE STRING "Added to the version, -dev<UTC yyyymmddHHMM>")
+if (NOT JETKVM_VERSION_SUFFIX MATCHES "^-dev[0-9]+$")
     message(FATAL_ERROR "JETKVM_VERSION_SUFFIX is '${JETKVM_VERSION_SUFFIX}', not -dev<yyyymmddHHMM>")
 endif()
-set(JETKVM_DESC_VERSION ${JETKVM_VERSION})
-if (JETKVM_VERSION_SUFFIX)
-    set(JETKVM_DESC_VERSION ${JETKVM_VERSION}-dev)
-endif()
+# For the 16 byte field in the image: without the time if that does not fit
+set(JETKVM_DESC_VERSION ${JETKVM_VERSION}-dev)
 set(JETKVM_VERSION ${JETKVM_VERSION}${JETKVM_VERSION_SUFFIX})
+string(LENGTH "${JETKVM_VERSION}" versionLength)
+if (versionLength LESS 16)
+    set(JETKVM_DESC_VERSION ${JETKVM_VERSION})
+endif()
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)

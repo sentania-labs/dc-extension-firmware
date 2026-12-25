@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Sends an update image to the DC power extension, as the KVM does.
 
-  upd_send.py --port /dev/ttyS3 jetkvm-dc-0.3.0.upd
-  upd_send.py --sim test/build/upd_sim jetkvm-dc-0.3.0.upd     (host build of the update code)
+  upd_send.py --port /dev/ttyS3 jetkvm-dc-0.2.0-dev202601020000.upd
+  upd_send.py --sim test/build/upd_sim jetkvm-dc-0.2.0-dev202601020000.upd
+                                                (host build of the update code)
 """
 
 import argparse
@@ -20,7 +21,7 @@ import zlib
 RETRIES = 3
 VERSION_TIMEOUT = 30.0
 DESC_VERSION = 0x1c     # version in the image, 16 characters
-FULL_VERSION = 0x30     # from 0.4.0 on, 32 characters (0xff before): not shortened
+FULL_VERSION = 0x30     # in full, 32 characters (0xff in images without it)
 
 
 def version_of(image):

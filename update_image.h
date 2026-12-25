@@ -10,7 +10,7 @@
 //   0x080000  stored settings (flash_store.c), 4 KB
 //   0x081000  install marker, 4 KB
 //   0x082000  staging area for a received image, 480 KB
-//   0x0fa000  counters and history (stats.c), 16 KB, not known to firmware before 0.4.0
+//   0x0fa000  counters and history (stats.c), 16 KB, not known to firmware without them
 #define UPD_BOOT_SIZE       0x8000
 #define UPD_APP_OFFSET      0x8000
 #define UPD_APP_SIZE        (512 * 1024 - UPD_APP_OFFSET)
@@ -26,7 +26,7 @@
 //   0x18  address of the start-up function that keeps the power pin (see jetkvm-dc.c)
 //   0x1c  version, 16 characters, zero terminated
 //   0x2c  size of the image as the linker laid it out
-//   0x30  full version, 32 characters, zero terminated (0xff before 0.4.0)
+//   0x30  full version, 32 characters, zero terminated (0xff in images without it)
 #define UPD_MAGIC           0x43444b4a  // "JKDC"
 #define UPD_HEADER_VERSION  1
 #define UPD_HEADER_SIZE     16

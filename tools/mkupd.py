@@ -56,7 +56,7 @@ def make_upd(app):
 
 def version_of(upd):
     field = upd[FULL_VERSION:FULL_VERSION + 32]
-    if field[0] in (0x00, 0xff):            # made before 0.4.0
+    if field[0] in (0x00, 0xff):            # an image without this field
         field = upd[DESC_VERSION:DESC_VERSION + 16]
     return field.split(b"\0")[0].decode()
 

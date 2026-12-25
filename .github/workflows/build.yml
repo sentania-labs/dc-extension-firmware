@@ -6,8 +6,7 @@ on:
       - dev
       - main
     tags:
-      - '[0-9]+.[0-9]+.[0-9]+'
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-dev[0-9]+'
   pull_request:
   workflow_dispatch:
 
@@ -59,16 +58,16 @@ jobs:
         echo "PICO_SDK_PATH=$HOME/pico-sdk" >> $GITHUB_ENV
 
     - name: Build firmware
-      # A version tag builds x.y.z and has to match CMakeLists.txt, everything else builds
-      # x.y.z-dev<UTC time>
+      # Every build is x.y.z-dev<UTC yyyymmddHHMM>, with x.y.z from CMakeLists.txt. A tag of
+      # this form builds exactly its name, everything else gets the time of the build.
       run: |
         version=$(sed -n 's/^set(JETKVM_VERSION \([0-9.]*\))$/\1/p' CMakeLists.txt)
         if [ "$GITHUB_REF_TYPE" = tag ]; then
-          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $version in CMakeLists.txt"
+          suffix=${GITHUB_REF_NAME#"$version"}
+          if [[ ! $suffix =~ ^-dev[0-9]{12}$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not $version-dev<yyyymmddHHMM> (version in CMakeLists.txt)"
             exit 1
           fi
-          suffix=
         else
           suffix=-dev$(date -u +%Y%m%d%H%M)
         fi

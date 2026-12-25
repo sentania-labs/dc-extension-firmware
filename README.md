@@ -42,7 +42,7 @@ Only an image that was verified and for which `UPD_APPLY` was sent is ever insta
 
 ## Reports
 
-Commands and replies are ASCII lines on the UART, like the others. Every reply starts with `STAT;`. The firmware only reports, nothing of this changes the power output. Firmware before 0.4.0 does not answer.
+Commands and replies are ASCII lines on the UART, like the others. Every reply starts with `STAT;`. The firmware only reports, nothing of this changes the power output. Firmware without the reports, the stock one among them, does not answer: ask `STAT_INFO` to find out, not the version.
 
 | Command | Reply |
 |---|---|
@@ -63,6 +63,6 @@ The counters are saved to flash at least every 10 minutes, at every start, befor
 
 The firmware is written in C using the Raspberry Pi Pico SDK. Knowledge of C programming and embedded systems is recommended. To get started, see [Getting Started with the Raspberry Pi Pico-Series](https://rptl.io/pico-get-started) for information on how to install the SDK and build the project.
 
-The version is set in `CMakeLists.txt`. CI builds of a branch or pull request are named `x.y.z-dev<UTC yyyymmddHHMM>` (`cmake -DJETKVM_VERSION_SUFFIX=-dev...`), a build of a tag `x.y.z` or `vx.y.z` has the plain version.
+A build is named after the stock firmware it is based on and the time it was built: `0.2.0-dev<UTC yyyymmddHHMM>`. Plain `0.2.0` is the stock firmware, no build of this source has that name. CI on a branch or pull request takes the time of the build, a git tag of this form builds exactly its name. A local build is `0.2.0-dev0` unless it gets `cmake -DJETKVM_VERSION_SUFFIX=-dev<time>`. The base version is in `CMakeLists.txt`. Versions are never compared: any valid image can be installed over any other, newer or older.
 
 The firmware is linked for the slot behind the first stage (`memmap_app.ld`). Do not flash `jetkvm-dc.elf` or `jetkvm-dc.bin` on their own to a board without the first stage, use the `.uf2`. The start-up code runs its own early resets in the place of `runtime_init_early_resets` of the pico-sdk (see `pwr_keep_early_resets` in `jetkvm-dc.c`); the build is checked with pico-sdk 2.0.0 and 2.3.1.

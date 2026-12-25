@@ -999,6 +999,46 @@ static void test_power_loss(void)
     CHECK(cuts > 30 && news == 0);
 }
 
+// Two builds of the same base version, installed in both orders and over themselves: no
+// version is compared, by the updater or by the first stage
+static void set_version(uint8_t *img, uint32_t size, const char *full)
+{
+    memset(img + UPD_DESC_VERSION, 0, 16);
+    memcpy(img + UPD_DESC_VERSION, full, 9);
+    memset(img + UPD_FULL_VERSION, 0, 32);
+    strcpy((char *)img + UPD_FULL_VERSION, full);
+    seal_image(img, size);
+}
+
+static void test_no_order(void)
+{
+    static const char *const early = "0.2.0-dev202601010000", *const late = "0.2.0-dev202601020000";
+    const char *const pairs[][2] = { { late, early }, { early, late }, { late, late } };
+    for (int i = 0; i < 6; i++)
+    {
+        const char *before = pairs[i / 2][0], *after = pairs[i / 2][1];
+        setup(200 + (uint32_t)i);
+        set_version(old_img, OLD_SIZE, before);
+        set_version(new_img, new_size, after);
+        memcpy(fake_flash + UPD_APP_OFFSET, old_img, OLD_SIZE);
+        CHECK(strcmp(send_image(new_img, new_size), "UPD;OK;VERIFIED\n") == 0);
+        CHECK(strcmp((char *)fake_flash + UPD_APP_OFFSET + UPD_FULL_VERSION, before) == 0);
+        if (i % 2 == 0)
+        {
+            apply_for_real = true;
+            CHECK(strcmp(cmd("UPD_APPLY"), "UPD;OK;APPLYING\n") == 0 && start_calls == 1);
+        }
+        else
+        {
+            upd_marker_set();       // power lost right after this: the first stage installs
+            CHECK(upd_boot_prepare());
+        }
+        CHECK(slot_is(new_img, new_size) && rest_untouched() && fw_start());
+        CHECK(strcmp((char *)fake_flash + UPD_APP_OFFSET + UPD_FULL_VERSION, after) == 0);
+        CHECK(upd_boot_prepare() && slot_is(new_img, new_size));
+    }
+}
+
 static void test_settings(void)
 {
     // Settings written by the stock firmware are read, through a whole update
@@ -1047,6 +1087,7 @@ int main(void)
     test_flash_error();
     test_first_stage();
     test_power_loss();
+    test_no_order();
     test_settings();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

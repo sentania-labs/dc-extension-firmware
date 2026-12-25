@@ -37,7 +37,7 @@
 #define STATS_MAX_MWH           999999999999ull
 
 // Four flash sectors behind the staging area (see update_image.h), inside the first
-// megabyte. No firmware before 0.4.0 uses them.
+// megabyte. Firmware without these reports does not use them.
 #define STATS_FLASH_OFFSET      0x0FA000
 #define STATS_FLASH_SECTORS     4
 

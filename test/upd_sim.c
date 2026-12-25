@@ -3,7 +3,8 @@
 // on the UART: a reading every second, VERSION, PWR_ON, PWR_OFF, the update commands, and
 // the reports (STAT_... and UPD_LAST) for a load of 19.42 V and 1.095 A while it is on.
 //
-// upd_sim [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]
+// upd_sim [--version V] [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]
+//   --version         what is reported before an update (default: the stock version)
 //   --report-version  what is reported after UPD_APPLY, instead of the version that is
 //                     in the installed image (a device that did not take the update)
 //   --flash-out   write the whole flash to FILE at the end
@@ -93,7 +94,11 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++)
     {
-        if (strcmp(argv[i], "--report-version") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc)
+        {
+            snprintf(version, sizeof(version), "%s", argv[++i]);
+        }
+        else if (strcmp(argv[i], "--report-version") == 0 && i + 1 < argc)
         {
             report_version = argv[++i];
         }
@@ -108,7 +113,7 @@ int main(int argc, char **argv)
         }
         else
         {
-            fprintf(stderr, "usage: upd_sim [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]\n");
+            fprintf(stderr, "usage: upd_sim [--version V] [--report-version V] [--flash-out FILE] [--drop-reply N[,COUNT]]\n");
             return 2;
         }
     }

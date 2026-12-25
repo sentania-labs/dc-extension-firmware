@@ -1,4 +1,4 @@
-// Host tests of the reports of 0.4.0: commands and replies, start history, voltage range
+// Host tests of the reports: commands and replies, start history, voltage range
 // and sags, energy, what the load does after a power command, saves with power loss,
 // flash write budget, UPD_LAST after every way an install can end.
 
@@ -250,7 +250,7 @@ static void test_commands(void)
     stats_poll(now);
     CHECK(sent_count == 1 && strncmp(sent, "STAT;ENERGY", 11) == 0);
 
-    // The update code of 0.3.0 gives no reply to UPD_LAST, and takes the line
+    // The update code gives no reply to UPD_LAST, and takes the line
     bool taken = false;
     for (const char *s = "UPD_LAST\n"; *s; s++) taken = upd_rx_char(*s);
     sent_count = 0;
@@ -951,7 +951,7 @@ static void test_budget(void)
 
 // ---- Installs -------------------------------------------------------------------
 
-// A firmware before 0.4.0 starts: reports, clears the marker, knows nothing of the rest
+// A firmware without the reports starts: reports, clears the marker, knows nothing of the rest
 static void start_old(void)
 {
     if (upd_marker_pending())
@@ -968,7 +968,7 @@ static void install(const uint8_t *img)
     CHECK(start_calls == 1 && memcmp(fake_flash + UPD_APP_OFFSET, img, IMG_SIZE) == 0);
 }
 
-// By a firmware from 0.4.0 on: it saves first
+// By a firmware with the reports: it saves first
 static void save_and_install(const uint8_t *img)
 {
     stage(img);
@@ -985,7 +985,7 @@ static void hand_flash(const uint8_t *img)
 
 static void test_last_install(void)
 {
-    // In place, from 0.3.x
+    // In place, from a firmware without the reports
     setup(8);
     install(img_b);
     start(STATS_START_JUMP);
@@ -999,7 +999,7 @@ static void test_last_install(void)
     start(STATS_START_POWER);
     IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
 
-    // In place, from 0.4.0: the time before is known to the second, nothing is lost
+    // In place, from one with them: the time before is known to the second, nothing is lost
     run(1000 * SECOND + 500000, true, 18000, 1000);
     uint64_t uwh = rec.energy_uwh;
     CHECK(uwh > 5000000);
@@ -1014,7 +1014,7 @@ static void test_last_install(void)
     start(STATS_START_JUMP);
     IS("STAT_START;0", "STAT;START;0;5;jump;50");
 
-    // To 0.3.x, which runs for a while and loses power, and back to the same 0.4.0
+    // To one without them, which runs for a while and loses power, and back to the same as before
     now += 70 * SECOND;
     save_and_install(img_a);
     uint8_t before[STATS_FLASH_SECTORS * UPD_SECTOR_SIZE];
@@ -1026,7 +1026,7 @@ static void test_last_install(void)
     CHECK(memcmp(before, fake_flash + STATS_FLASH_OFFSET, sizeof(before)) == 0);
     start(STATS_START_JUMP);
     IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
-    IS("STAT_START;0", "STAT;START;0;6;jump;-1");      // how long 0.3.x ran is not known
+    IS("STAT_START;0", "STAT;START;0;6;jump;-1");      // how long that one ran is not known
     IS("STAT_START;1", "STAT;START;1;5;jump;50");
     CHECK(rec.energy_uwh == uwh);
 
@@ -1069,7 +1069,7 @@ static void test_last_install(void)
         }
     }
 
-    // Another firmware by hand, and a transfer before 0.4.0 first runs
+    // Another firmware by hand, and a transfer before this firmware first runs
     save_and_install(img_c);
     start(STATS_START_JUMP);
     hand_flash(img_b);
@@ -1204,7 +1204,7 @@ static void test_last_install_power_loss(void)
             {
                 IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
                 IS("STAT_START;0", "STAT;START;0;2;jump;100");
-                // As in 0.3.0: marker (blank here), 3 sectors, 36 pages. Then nothing but the
+                // As without the reports: marker (blank here), 3 sectors, 36 pages. Then nothing but the
                 // operation that clears the marker.
                 CHECK(acked && reports == 1 && ops_at_report - ops_at_ack == 1 + 3 + 36);
                 CHECK(fake_ops - ops_at_report >= 2);
@@ -1228,7 +1228,7 @@ static void test_last_install_power_loss(void)
             }
             else if (at < ops_at_ack + 1 && !is_new)
             {
-                // The marker itself, as in 0.3.0: the old firmware runs
+                // The marker itself: the old firmware runs
                 IS("UPD_LAST", "STAT;UPD_LAST;none;0");
                 CHECK(rec.starts == 2 && rec.ran_s[0] == 100 && !pending);
             }
@@ -1302,7 +1302,7 @@ static void test_last_install_power_loss(void)
         IS("UPD_LAST", finished ? "STAT;UPD_LAST;finished;1" : "STAT;UPD_LAST;jump;0");
     }
 
-    // 0.4.0, then 0.3.x, then the same 0.4.0 again and power lost before its first save: the
+    // With the reports, without, then the first again and power lost before its first save: the
     // time in the record is not that of the run before
     setup(9001);
     start(STATS_START_POWER);
@@ -1323,8 +1323,7 @@ static void test_last_install_power_loss(void)
     CHECK(rec.ran_s[0] == -1);
 }
 
-// The settings of the board: the same file and code in 0.3.0 and here, nothing of this
-// touches them, and an update of any size leaves the counters alone
+// The settings of the board: nothing of the reports touches them, and an update of any size leaves the counters alone
 static void test_other_data(void)
 {
     setup(9);
