@@ -246,7 +246,8 @@ static bool settled;
 static int64_t usual;                   // mV * 65536
 static bool in_sag;
 static bool is_high;
-static uint64_t level_us;               // sag or high voltage since
+static bool is_back;                     // in a sag: 90 % or more again
+static uint64_t level_us;               // like this since
 
 // Power command and what the current did after it
 enum { LOAD_UNKNOWN, LOAD_WAITING, LOAD_CONFIRMED, LOAD_UNCONFIRMED };
@@ -406,15 +407,28 @@ static void voltage_sample(uint64_t now_us, uint64_t dt_us, int32_t mv)
         {
             in_sag = false;
         }
+        else if (is_back != (level >= usual * STATS_SAG_PCT))
+        {
+            is_back = !is_back;
+            level_us = now_us;
+        }
         else if (now_us - level_us >= STATS_LEVEL_US)
         {
-            voltage_new_level(now_us, mv);
+            if (is_back)
+            {
+                in_sag = false;         // back, only not up to 95 %
+            }
+            else
+            {
+                voltage_new_level(now_us, mv);
+            }
         }
         return;                         // the average stands still
     }
     if (level < usual * STATS_SAG_PCT)
     {
         in_sag = true;
+        is_back = false;
         is_high = false;
         level_us = now_us;
         inc_u32(&since_start.sags);
@@ -588,9 +602,11 @@ bool stats_save_if_due(uint64_t now_us)
     uint64_t since = now_us - saved_us;
     bool first = !saved_early && now_us - start_us >= STATS_FIRST_SAVE_S * 1000000ull;
 
-    // Not while a sag lasts: the supply may be about to go
-    if (in_sag || !(first || since >= STATS_SAVE_S * 1000000ull ||
-                    (dirty && since >= STATS_EARLY_SAVE_S * 1000000ull)))
+    // Not while a sag lasts, the supply may be about to go, but in time for the longest
+    // time between two saves
+    bool due = first || since >= STATS_REGULAR_SAVE_S * 1000000ull ||
+               (dirty && since >= STATS_EARLY_SAVE_S * 1000000ull);
+    if (!due || (in_sag && since < STATS_LATEST_SAVE_S * 1000000ull))
     {
         return false;
     }

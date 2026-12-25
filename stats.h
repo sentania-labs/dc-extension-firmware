@@ -13,7 +13,9 @@
 #define STATS_PROTO             1
 
 #define STATS_SAMPLE_US         5000        // one sample of voltage and current
-#define STATS_SAVE_S            600         // regular save
+#define STATS_SAVE_S            600         // longest time between two saves
+#define STATS_REGULAR_SAVE_S    590         // regular save, put off while a sag lasts
+#define STATS_LATEST_SAVE_S     598         // but not longer than this
 #define STATS_FIRST_SAVE_S      60          // first save after a start
 #define STATS_EARLY_SAVE_S      60          // after a sag or STAT_CLEAR: this long after the last save
 #define STATS_STARTS_KEPT       8

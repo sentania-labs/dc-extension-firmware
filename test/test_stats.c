@@ -364,6 +364,28 @@ static void test_sags(void)
         IS("STAT_RANGE;CLEAR", expect);
     }
 
+    // Back after a sag, but only to 92 %: that is no new level. The sag is over after 10 s,
+    // the next one counts.
+    setup(3);
+    start(STATS_START_POWER);
+    run(30 * SECOND, true, 19000, 1000);
+    run(STEP, true, 16000, 1000);
+    run(9 * SECOND, true, 17480, 1000);
+    CHECK(in_sag && since_start.sags == 1);
+    run(2 * SECOND, true, 17480, 1000);
+    CHECK(!in_sag && usual > (int64_t)18900 << 16);
+    run(STEP, true, 16000, 1000);
+    CHECK(in_sag && since_start.sags == 2);
+    // Around the threshold for a long time: neither 10 s below nor 10 s above it
+    for (int i = 0; i < 6; i++)
+    {
+        run(8 * SECOND, true, 17480, 1000);
+        run(8 * SECOND, true, 16000, 1000);
+    }
+    CHECK(in_sag && since_start.sags == 2 && usual > (int64_t)18900 << 16);
+    run(3 * SECOND, true, 16000, 1000);
+    CHECK(!in_sag && usual == (int64_t)16000 << 16);
+
     // Slow droop: 19 V to 15 V in an hour. The average follows, the lowest voltage shows it.
     setup(3);
     start(STATS_START_POWER);
@@ -559,7 +581,7 @@ static void test_save_times(void)
     CHECK(!stats_save_if_due(now));
     run(2 * SECOND, true, 19000, 1000);
     CHECK(stats_save_if_due(now) && !stats_save_if_due(now));
-    run(598 * SECOND, true, 19000, 1000);
+    run(588 * SECOND, true, 19000, 1000);
     CHECK(!stats_save_if_due(now));
     run(3 * SECOND, true, 19000, 1000);
     CHECK(stats_save_if_due(now));
@@ -578,6 +600,32 @@ static void test_save_times(void)
     CHECK(stats_save_if_due(now));
     start(STATS_START_POWER);
     CHECK(rec.clear.sags == 2 && rec.clear.min_mv == 15000);
+
+    // Whatever the voltage does and at whatever time: with half a second in every second in
+    // which it may save, two saves are never more than 600 s apart
+    for (int offset = 580; offset <= 600; offset++)
+    {
+        setup(10);
+        start(STATS_START_POWER);
+        run(61 * SECOND, true, 19000, 1000);
+        CHECK(stats_save_if_due(now));
+        uint64_t last = now;
+        for (int s = 1; s <= 605; s++)
+        {
+            run(SECOND, true, s > offset ? 16000 : 19000, 1000);
+            if (stats_save_if_due(now))
+            {
+                CHECK(now - last <= STATS_SAVE_S * SECOND - SECOND);
+                CHECK(s <= 600);
+                last = now;
+                break;
+            }
+        }
+        CHECK(last == now);
+        uint32_t covered = rec.covered_s;
+        start(STATS_START_POWER);
+        CHECK(rec.covered_s == covered);
+    }
 }
 
 static void test_load(void)
@@ -854,15 +902,14 @@ static void year(const char *name, uint32_t sag_every, uint32_t start_every, lon
     {
         now += SECOND;
         stats_sample(now, true, sag_every && s % sag_every == 0 ? 15000 : 19000, 1000000);
-        bool saved = stats_save_if_due(now);
-        if (start_every && s % start_every == 0)
+        if (stats_save_if_due(now))
         {
-            start(STATS_START_POWER);
             saves++;
             erases += rec_pos % REC_PER_SECTOR == 0;
         }
-        if (saved)
+        if (start_every && s % start_every == 0)
         {
+            start(STATS_START_POWER);
             saves++;
             erases += rec_pos % REC_PER_SECTOR == 0;
         }
@@ -876,7 +923,7 @@ static void year(const char *name, uint32_t sag_every, uint32_t start_every, lon
 
 static void test_budget(void)
 {
-    year("nothing happens", 0, 0, 52561);
+    year("nothing happens", 0, 0, 53452);
     year("a sag every 3 s", 3, 0, 525601);
     year("a power loss every hour", 0, 3600, 9 * 8760);
 }

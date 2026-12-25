@@ -57,7 +57,7 @@ Commands and replies are ASCII lines on the UART, like the others. Every reply s
 
 `-1` means not known. Voltage and current are sampled every 5 ms. A sag is a sample below 90 % of the usual voltage (an average over about a minute) while the output is on.
 
-The counters are saved to flash every 10 minutes, at every start, before an update, and within a minute after a sag or a clear. That is about 53,000 records of 128 bytes a year over four sectors, 4,100 erases of each sector in ten years. With a sag in every single minute it would be 41,000. Typical flash parts are rated for 100,000.
+The counters are saved to flash at least every 10 minutes, at every start, before an update, and within a minute after a sag or a clear. That is about 53,500 records of 128 bytes a year over four sectors, 4,200 erases of each sector in ten years. With a sag in every single minute it would be 41,000. Typical flash parts are rated for 100,000.
 
 # Development
 
