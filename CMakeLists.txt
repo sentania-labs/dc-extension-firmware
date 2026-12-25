@@ -50,7 +50,7 @@ pico_sdk_init()
 
 # Add executable. Default name is the project name.
 
-add_executable(jetkvm-dc jetkvm-dc.c driver_ina219.c flash_store.c stats.c uart_update.c update_image.c)
+add_executable(jetkvm-dc jetkvm-dc.c driver_ina219.c flash_store.c sampler.c stats.c uart_update.c update_image.c)
 
 pico_set_program_name(jetkvm-dc "jetkvm-dc")
 pico_set_program_version(jetkvm-dc "${JETKVM_VERSION}")

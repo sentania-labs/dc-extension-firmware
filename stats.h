@@ -30,7 +30,8 @@
 #define STATS_LOAD_HOLD_US      100000
 #define STATS_LOAD_WINDOW_US    5000000
 
-#define STATS_MAX_GAP_US        2000000     // energy is not guessed over a longer gap
+#define STATS_MAX_STEP_US       25000       // more between two samples is a gap: no energy for it
+#define STATS_MAX_GAP_US        2000000     // the voltage has to settle again after a longer one
 #define STATS_MAX_MWH           999999999999ull
 
 // Four flash sectors behind the staging area (see update_image.h), inside the first
@@ -59,6 +60,9 @@ uint8_t stats_power_seq(void);
 
 // One sample: level of the power output, voltage, current
 void stats_sample(uint64_t now_us, bool out_on, int32_t mv, int32_t ua);
+
+// A sample was due and there is none
+void stats_sample_missed(void);
 
 // Interrupt: every received character. True if the line it belongs to is a STAT_ command.
 bool stats_rx_char(char ch);

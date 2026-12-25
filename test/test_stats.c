@@ -8,6 +8,7 @@
 #include "fake_flash.h"
 #include "../flash_store.h"
 #include "../uart_update.h"
+#include "../sampler.h"
 #include "../stats.c"
 
 static int checks = 0;
@@ -138,7 +139,7 @@ static void clear_ram(void)
 {
     energy_fj = 0;
     covered_us = 0;
-    have_prev = prev_on = false;
+    have_prev = prev_on = missed = false;
     prev_us = prev_nw = 0;
     prev_seq = 0;
     supply_seen = settled = in_sag = is_high = false;
@@ -498,30 +499,32 @@ static void test_energy(void)
     printf("energy of a pulsed load: error %.3f %%\n", error * 100);
     CHECK(error > -0.005 && error < 0.005);
 
-    // No guess over a gap: 1.5 s are bridged, 3 s are not
+    // Nothing is added for a gap, neither energy nor time: 1.5 s without samples (sensor or
+    // flash erase), and a single sample that failed
     setup(4);
     start(STATS_START_POWER);
     stats_sample(now, true, 20000, 1800000);
     now += 1500000;
     stats_sample(now, true, 20000, 1800000);
-    CHECK(rec.energy_uwh == 15000 && rec.covered_s == 1);
-    now += 3 * SECOND;
+    CHECK(rec.energy_uwh == 0 && energy_fj == 0 && rec.covered_s == 0 && covered_us == 0);
+    stats_sample_missed();
+    now += 2 * STEP;
     stats_sample(now, true, 20000, 1800000);
-    CHECK(rec.energy_uwh == 15000 && rec.covered_s == 1);
+    CHECK(energy_fj == 0 && covered_us == 0);
+    stats_sample(now += 20000, true, 20000, 1800000);      // 36 W, 20 ms: 200 uWh
+    CHECK(rec.energy_uwh == 200 && covered_us == 20000);
 
     // Between two samples the power is taken as a straight line
-    now += 3 * SECOND;
-    stats_sample(now, true, 20000, 0);
-    now += SECOND;
-    stats_sample(now, true, 20000, 1800000);
-    CHECK(rec.energy_uwh == 20000 && rec.covered_s == 2);
-    rec.energy_uwh = 15000;
+    stats_sample(now += STEP, true, 20000, 0);
+    rec.energy_uwh = 0;
+    energy_fj = 0;
+    stats_sample(now += 20000, true, 20000, 1800000);
+    CHECK(rec.energy_uwh == 100);
 
-    // Largest values of the sensor over the longest step: no overflow
-    now += STATS_MAX_GAP_US;
+    // Largest values of the sensor over the longest step: 524 W, 25 ms
     prev_nw = 32760ull * 15999511;
-    stats_sample(now, true, 32760, 15999511);
-    CHECK(rec.energy_uwh - 15000 >= 291191 && rec.energy_uwh - 15000 <= 291194);
+    stats_sample(now += STATS_MAX_STEP_US, true, 32760, 15999511);
+    CHECK(rec.energy_uwh - 100 >= 3639 && rec.energy_uwh - 100 <= 3641);
 
     // Limits: it stops, it does not wrap
     rec.energy_uwh = STATS_MAX_MWH * 1000 - 5;
@@ -629,6 +632,19 @@ static void test_load(void)
     run(6 * SECOND, true, 19000, 29);
     IS("STAT_LOAD", "STAT;LOAD;on;unconfirmed;29;5");
 
+    // Two readings above the floor with nothing in between prove nothing
+    stats_power_command(true);
+    stats_sample(now += STEP, true, 19000, 35000);
+    stats_sample(now += 150000, true, 19000, 35000);
+    CHECK(load_result == LOAD_WAITING);
+    run(90000, true, 19000, 35);
+    CHECK(load_result == LOAD_WAITING);
+    stats_sample_missed();                  // one failed sample is enough
+    run(95000, true, 19000, 35);
+    CHECK(load_result == LOAD_WAITING);
+    run(15000, true, 19000, 35);
+    CHECK(load_result == LOAD_CONFIRMED);
+
     // Sensor silent: unknown, also if it stopped on the way
     stats_power_command(true);
     stats_poll(now);
@@ -651,6 +667,89 @@ static void test_load(void)
     // worst (it takes 2.5 s of flash writes in the interrupt), never a wrong state
     start(STATS_START_POWER);
     IS("STAT_LOAD", "STAT;LOAD;none;unknown;-1;-1");
+}
+
+// The sensor of the sampler: how long a register takes, and whether it answers
+static uint64_t bus_time;
+static bool bus_dead;
+static int bus_reads, bus_samples;
+
+bool sampler_read(uint8_t reg, uint16_t *value, uint64_t until_us)
+{
+    bus_reads++;
+    if (bus_dead || now + bus_time > until_us)
+    {
+        now = now > until_us ? now : until_us;      // waits as long as it may
+        return false;
+    }
+    now += bus_time;
+    *value = reg == SAMPLER_REG_BUS ? (uint16_t)(19000 / 4 << 3 | 2) : 2048;
+    return true;
+}
+
+void sampler_done(uint8_t seq, uint16_t bus_mv, int16_t current_raw)
+{
+    CHECK(seq == stats_power_seq() && bus_mv == 19000 && current_raw == 2048);
+    bus_samples++;
+}
+
+static void test_sampler(void)
+{
+    // The sensor stops answering at any time before a reading: the reading is not late
+    now = 100 * SECOND;
+    for (uint64_t left = 1; left < 30000; left += 7)
+    {
+        bus_time = 470;
+        bus_dead = false;
+        now += 100000;
+        sampler_reading_done(true);
+        uint64_t reading = now + left, begin = now;
+        bus_dead = true;
+        bus_reads = 0;
+        sampler_poll(now, reading);
+        CHECK(now <= reading && (now == begin || now + SAMPLER_MARGIN_US <= reading));
+        CHECK(now - begin <= SAMPLER_TIMEOUT_US && bus_reads == (left >= SAMPLER_TIME_US));
+        CHECK(missed == (bus_reads > 0));
+        missed = false;
+        // Answers, but so slowly that only one register fits
+        bus_dead = false;
+        bus_time = 1500;
+        now += 100000;
+        reading = now + left;
+        sampler_reading_done(true);
+        sampler_poll(now, reading);
+        CHECK(now <= reading);
+        missed = false;
+    }
+    // A sensor that is well: 200 samples a second, up to the reading
+    bus_time = 470;
+    sampler_reading_done(true);
+    bus_samples = 0;
+    now += 100000;
+    for (uint64_t reading = now + SECOND; now < reading; now += 1000)
+    {
+        sampler_poll(now, reading);
+        CHECK(now <= reading);
+    }
+    CHECK(bus_samples >= 198 && bus_samples <= 201 && !missed);
+    // Dead: two attempts, then none until a reading went through
+    bus_dead = true;
+    bus_reads = 0;
+    for (int i = 0; i < 100; i++)
+    {
+        now += 5000;
+        sampler_poll(now, now + SECOND);
+    }
+    CHECK(bus_reads == SAMPLER_ERRORS_MAX && missed);
+    sampler_reading_done(false);
+    now += 5000;
+    sampler_poll(now, now + SECOND);
+    CHECK(bus_reads == SAMPLER_ERRORS_MAX);
+    bus_dead = false;
+    sampler_reading_done(true);
+    now += 5000;
+    sampler_poll(now, now + SECOND);
+    CHECK(bus_reads == SAMPLER_ERRORS_MAX + 2);
 }
 
 // Power is lost at every flash operation of a long row of saves: the state is the last
@@ -747,6 +846,7 @@ static void year(const char *name, uint32_t sag_every, uint32_t start_every, lon
     long saves = 0, erases = 0;
     setup(7);
     start(STATS_START_POWER);
+    run(2 * SECOND, true, 19000, 1000);
     long first_ops = fake_ops;
     uint8_t settings[UPD_SECTOR_SIZE];
     memcpy(settings, fake_flash + 512 * 1024, sizeof(settings));
@@ -1199,6 +1299,7 @@ int main(int argc, char **argv)
     test_energy();
     test_save_times();
     test_load();
+    test_sampler();
     test_save_power_loss();
     test_last_install();
     test_last_install_power_loss();

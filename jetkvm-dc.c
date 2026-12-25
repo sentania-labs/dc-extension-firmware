@@ -13,6 +13,7 @@
 #include "hardware/sync.h"
 #include "driver_ina219.h"
 #include "flash_store.h"
+#include "sampler.h"
 #include "stats.h"
 #include "uart_update.h"
 #include "update_image.h"
@@ -219,10 +220,8 @@ static ina219_handle_t ina219;
 // and the transfer timeout run there). A transfer takes well under 1 ms.
 #define INA219_I2C_TIMEOUT_US 20000
 
-// For the samples between two readings (sample_poll)
+// For the samples between two readings (sampler_read)
 #define INA219_ADDR     0x40
-#define INA219_REG_BUS  0x02
-#define INA219_REG_AMPS 0x04
 
 uint8_t ina219_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) {
     printf("ina219: i2c read %d bytes from reg 0x%02x addr %d\n", len, reg, addr);
@@ -370,18 +369,9 @@ ina219_i2c_init();
     return 0;
 }
 
-static bool power_ready;            // power_init() went through
-static int sample_errors;           // in a row, sampling stops at SAMPLE_ERRORS_MAX
-static uint64_t next_sample_us;
-
-#define SAMPLE_ERRORS_MAX 2
-#define SAMPLE_TIME_US    2500      // a sample takes about 1 ms, it must not delay a reading
-
-// Registers of the sensor to units: bus voltage 4 mV per bit from bit 3, current
-// 160 mV / 10 mOhm / 32768 = 488.28125 uA per bit (see power_init). "seq" is
-// stats_power_seq() from before the read: if the output was switched during the read
-// the values belong to neither state.
-static void sample_done(uint8_t seq, uint16_t bus_mv, int16_t current_raw)
+// Current: 160 mV / 10 mOhm / 32768 = 488.28125 uA per bit (see power_init). If the output
+// was switched during the read the values belong to neither state.
+void sampler_done(uint8_t seq, uint16_t bus_mv, int16_t current_raw)
 {
     bool out_on = gpio_get(PWR_PIN);
     if (seq == stats_power_seq())
@@ -390,48 +380,18 @@ static void sample_done(uint8_t seq, uint16_t bus_mv, int16_t current_raw)
     }
 }
 
-// Reads one register without a line on the debug output
-static bool sample_register(uint8_t reg, uint16_t *value)
+// Without a line on the debug output
+bool sampler_read(uint8_t reg, uint16_t *value, uint64_t until_us)
 {
+    absolute_time_t until = from_us_since_boot(until_us);
     uint8_t buf[2];
-    if (i2c_write_timeout_us(i2c0, INA219_ADDR, &reg, 1, true, INA219_I2C_TIMEOUT_US) != 1 ||
-        i2c_read_timeout_us(i2c0, INA219_ADDR, buf, 2, false, INA219_I2C_TIMEOUT_US) != 2)
+    if (i2c_write_blocking_until(i2c0, INA219_ADDR, &reg, 1, true, until) != 1 ||
+        i2c_read_blocking_until(i2c0, INA219_ADDR, buf, 2, false, until) != 2)
     {
         return false;
     }
     *value = (uint16_t)(buf[0] << 8 | buf[1]);
     return true;
-}
-
-// Samples between two readings. The power register is not read: that would clear the
-// "conversion ready" bit the next reading checks. A sensor that does not answer costs
-// time, so sampling stops then until a reading went through again.
-static void sample_poll(int64_t until_reading_us)
-{
-    uint64_t now = time_us_64();
-    uint16_t bus, current;
-
-    if (!power_ready || sample_errors >= SAMPLE_ERRORS_MAX || now < next_sample_us || until_reading_us < SAMPLE_TIME_US)
-    {
-        return;
-    }
-    next_sample_us += STATS_SAMPLE_US;
-    if (next_sample_us <= now)
-    {
-        next_sample_us = now + STATS_SAMPLE_US;
-    }
-
-    uint8_t seq = stats_power_seq();
-    if (!sample_register(INA219_REG_BUS, &bus) || !sample_register(INA219_REG_AMPS, &current))
-    {
-        sample_errors++;
-        return;
-    }
-    sample_errors = 0;
-    if (!(bus & 1))                 // math overflow: the current is not valid
-    {
-        sample_done(seq, (uint16_t)((bus >> 3) * 4), (int16_t)current);
-    }
 }
 
 uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
@@ -454,7 +414,7 @@ uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
     {
         return 1;
     }
-    sample_done(seq, (uint16_t)(u_raw * 4), s_raw);
+    sampler_done(seq, (uint16_t)(u_raw * 4), s_raw);
     
     /* read power */
     res = ina219_read_power(&ina219, (uint16_t *)&u_raw, mW);
@@ -607,7 +567,7 @@ int main()
 
     stats_start(start_kind(), time_us_64());
 
-    power_ready = power_init() == 0;
+    power_init();
 
     float voltage;
     float current;
@@ -629,17 +589,18 @@ int main()
             char uart_msg[128];
             snprintf(uart_msg, sizeof(uart_msg), "%d;%.2f;%.2f;%.2f;%d\n", power_state, voltage, current, power, restore_mode);
             uart_puts(UART_ID, uart_msg);
-            sample_errors = 0;
+            sampler_reading_done(true);
         } else {
             printf("Error reading INA219\n");
             uart_puts(UART_ID, "Error reading INA219\n");
+            sampler_reading_done(false);
         }
 
         absolute_time_t next_reading = make_timeout_time_ms(1000);
         while (!time_reached(next_reading))
         {
             upd_poll(to_ms_since_boot(get_absolute_time()));
-            sample_poll(absolute_time_diff_us(get_absolute_time(), next_reading));
+            sampler_poll(time_us_64(), to_us_since_boot(next_reading));
             stats_task(absolute_time_diff_us(get_absolute_time(), next_reading));
             sleep_ms(1);
         }

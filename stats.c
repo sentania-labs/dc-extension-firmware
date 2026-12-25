@@ -233,6 +233,7 @@ static uint64_t energy_fj;              // less than 1 uWh, not in the record ye
 static uint32_t covered_us;             // less than 1 s
 
 static bool have_prev;
+static bool missed;                     // a sample is missing since prev_us
 static uint64_t prev_us;
 static uint64_t prev_nw;
 static bool prev_on;
@@ -297,7 +298,7 @@ static void load_update(uint64_t now_us)
     }
 }
 
-static void load_sample(uint64_t now_us, int32_t ua)
+static void load_sample(uint64_t now_us, int32_t ua, bool gap)
 {
     if (load_result != LOAD_WAITING)
     {
@@ -313,7 +314,7 @@ static void load_sample(uint64_t now_us, int32_t ua)
         load_streak = false;
         return;
     }
-    if (!load_streak)
+    if (!load_streak || gap)
     {
         load_streak = true;
         load_streak_us = now_us;
@@ -449,7 +450,7 @@ static void energy_add(uint64_t nw, uint64_t dt_us)
         covered_us -= 1000000;
         inc_u32(&rec.covered_s);
     }
-    // At most 32 V * 16 A = 5.2e11 nW and 2 s: 1.1e18, fits
+    // At most 32 V * 16 A = 5.2e11 nW and 25 ms: fits
     energy_fj += (prev_nw + nw) / 2 * dt_us;
     if (energy_fj >= FJ_PER_UWH)
     {
@@ -462,14 +463,21 @@ static void energy_add(uint64_t nw, uint64_t dt_us)
     }
 }
 
+void stats_sample_missed(void)
+{
+    missed = true;
+}
+
 void stats_sample(uint64_t now_us, bool out_on, int32_t mv, int32_t ua)
 {
-    load_update(now_us);
-    load_sample(now_us, ua);
-
     uint64_t dt = have_prev ? now_us - prev_us : 0;
+    bool gap = !have_prev || missed || dt > STATS_MAX_STEP_US;
+
+    load_update(now_us);
+    load_sample(now_us, ua, gap);
+
     uint64_t nw = out_on && mv > 0 && ua > 0 ? (uint64_t)mv * (uint64_t)ua : 0;
-    if (have_prev && dt <= STATS_MAX_GAP_US)
+    if (!gap)
     {
         energy_add(nw, dt);
     }
@@ -481,15 +489,22 @@ void stats_sample(uint64_t now_us, bool out_on, int32_t mv, int32_t ua)
     {
         voltage_unsettle();
     }
+    else if (gap)
+    {
+        // Whatever has to last without a break begins again
+        supply_seen = false;
+        level_us = now_us;
+    }
     if (out_on)
     {
         int32_t ma = ua < 0 ? 0 : ua / 1000;
         range_current(&since_start, ma);
         range_current(&rec.clear, ma);
-        voltage_sample(now_us, dt, mv);
+        voltage_sample(now_us, gap ? 0 : dt, mv);
     }
 
     have_prev = true;
+    missed = false;
     prev_us = now_us;
     prev_nw = nw;
     prev_on = out_on;

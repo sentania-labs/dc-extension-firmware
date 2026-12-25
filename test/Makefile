@@ -14,9 +14,9 @@ $(BUILD)/upd_sim: upd_sim.c fake_flash.c fake_flash.h ../stats.c ../stats.h ../u
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ upd_sim.c fake_flash.c ../stats.c ../uart_update.c ../update_image.c
 
-$(BUILD)/test_stats: test_stats.c fake_flash.c fake_flash.h ../stats.c ../stats.h ../uart_update.c ../uart_update.h ../update_image.c ../update_image.h ../flash_store.c
+$(BUILD)/test_stats: test_stats.c fake_flash.c fake_flash.h ../sampler.c ../sampler.h ../stats.c ../stats.h ../uart_update.c ../uart_update.h ../update_image.c ../update_image.h ../flash_store.c
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_stats.c fake_flash.c ../uart_update.c ../update_image.c ../flash_store.c
+	$(CC) $(CFLAGS) -o $@ test_stats.c fake_flash.c ../sampler.c ../uart_update.c ../update_image.c ../flash_store.c
 
 test: $(BUILD)/test_update $(BUILD)/test_stats $(BUILD)/upd_sim
 	$(BUILD)/test_update
