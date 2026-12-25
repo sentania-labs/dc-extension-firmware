@@ -27,7 +27,7 @@ set(PICO_BOARD pico CACHE STRING "Board type")
 
 # The .uf2 is made by tools/mkupd.py (first stage + firmware), picotool is not needed
 set(PICO_NO_PICOTOOL 1)
-set(JETKVM_VERSION 0.3.0)
+set(JETKVM_VERSION 0.3.1)
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
