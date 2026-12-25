@@ -20,6 +20,14 @@ import zlib
 RETRIES = 3
 VERSION_TIMEOUT = 30.0
 DESC_VERSION = 0x1c     # version in the image, 16 characters
+FULL_VERSION = 0x30     # from 0.4.0 on, 32 characters (0xff before): not shortened
+
+
+def version_of(image):
+    field = image[FULL_VERSION:FULL_VERSION + 32]
+    if len(field) < 32 or field[0] in (0x00, 0xff):
+        field = image[DESC_VERSION:DESC_VERSION + 16]
+    return field.split(b"\0")[0].decode(errors="replace")
 
 
 class Link:
@@ -96,7 +104,7 @@ def main():
 
     with open(args.image, "rb") as f:
         image = f.read()
-    expected = image[DESC_VERSION:DESC_VERSION + 16].split(b"\0")[0].decode(errors="replace")
+    expected = version_of(image)
 
     sim = None
     if args.port:

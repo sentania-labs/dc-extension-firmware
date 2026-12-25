@@ -50,12 +50,18 @@ SECTIONS
         KEEP (*(.upd_desc))
         __upd_desc_end = .;
         LONG(__flash_binary_end - __flash_binary_start)
+        /* The full version, 32 characters */
+        __upd_version_start = .;
+        KEEP (*(.upd_version))
+        __upd_version_end = .;
         FILL(0xff)
         . = ALIGN(256);
     } > FLASH
 
     ASSERT(__upd_desc_end - __upd_desc_start == 28,
         "ERROR: the firmware does not declare itself (upd_desc)")
+    ASSERT(__upd_version_end - __upd_version_start == 32,
+        "ERROR: the firmware does not hold its full version (upd_version)")
 
     /* boot2 is part of the first stage */
     /DISCARD/ : {

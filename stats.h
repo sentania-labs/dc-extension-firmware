@@ -1,0 +1,78 @@
+#ifndef STATS_H
+#define STATS_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+// What the firmware reports about the power it switches (STAT_... commands, UPD_LAST).
+// It only reports: nothing in here changes the power output.
+//
+// Everything runs in the main loop, except stats_rx_char() and stats_power_command(),
+// which are called from the UART interrupt.
+
+#define STATS_PROTO             1
+
+#define STATS_SAMPLE_US         5000        // one sample of voltage and current
+#define STATS_SAVE_S            600         // regular save
+#define STATS_FIRST_SAVE_S      60          // first save after a start
+#define STATS_EARLY_SAVE_S      60          // after a sag or STAT_CLEAR: this long after the last save
+#define STATS_STARTS_KEPT       8
+
+#define STATS_SAG_PCT           90          // a sag begins below this part of the usual voltage
+#define STATS_SAG_END_PCT       95
+#define STATS_HIGH_PCT          110         // above this for STATS_LEVEL_US: new usual voltage
+#define STATS_LEVEL_US          10000000
+#define STATS_AVERAGE_US        60000000    // time constant of the usual voltage
+#define STATS_SETTLE_US         1000000     // no judgement until the voltage was there this long
+#define STATS_MIN_SUPPLY_MV     3000
+
+#define STATS_FLOOR_UA          30000       // current from which a load counts as present
+#define STATS_LOAD_HOLD_US      100000
+#define STATS_LOAD_WINDOW_US    5000000
+
+#define STATS_MAX_GAP_US        2000000     // energy is not guessed over a longer gap
+#define STATS_MAX_MWH           999999999999ull
+
+// Four flash sectors behind the staging area (see update_image.h), inside the first
+// megabyte. No firmware before 0.4.0 uses them.
+#define STATS_FLASH_OFFSET      0x0FA000
+#define STATS_FLASH_SECTORS     4
+
+typedef enum {
+    STATS_START_OTHER,
+    STATS_START_POWER,
+    STATS_START_RUN,
+    STATS_START_WATCHDOG,
+    STATS_START_JUMP
+} stats_start_t;
+
+// Once per start, before the install marker is cleared: reads the stored state, counts
+// the start and saves.
+void stats_init(stats_start_t kind, uint64_t now_us);
+
+// Interrupt: PWR_ON or PWR_OFF was carried out
+void stats_power_command(bool on);
+
+// Changes with every power command. A sample during which it changed is not used.
+uint8_t stats_power_seq(void);
+
+// One sample: level of the power output, voltage, current
+void stats_sample(uint64_t now_us, bool out_on, int32_t mv, int32_t ua);
+
+// Interrupt: every received character. True if the line it belongs to is a STAT_ command.
+bool stats_rx_char(char ch);
+
+// Main loop: answers a received command, watches the time after a power command
+void stats_poll(uint64_t now_us);
+
+// Main loop, when there is time for a flash operation (typically 50 ms, at most 0.5 s
+// once in 32 saves, a few ms otherwise): saves if it is due. Returns true if it did.
+bool stats_save_if_due(uint64_t now_us);
+
+// Before the staged image is installed: saves, so that nothing is lost by the update
+void stats_before_apply(uint64_t now_us);
+
+// Provided by the firmware
+void stats_send(const char *line);
+
+#endif // STATS_H

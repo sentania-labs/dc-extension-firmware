@@ -5,6 +5,9 @@ on:
     branches:
       - dev
       - main
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
   workflow_dispatch:
 
@@ -56,8 +59,20 @@ jobs:
         echo "PICO_SDK_PATH=$HOME/pico-sdk" >> $GITHUB_ENV
 
     - name: Build firmware
+      # A version tag builds x.y.z and has to match CMakeLists.txt, everything else builds
+      # x.y.z-dev<UTC time>
       run: |
-        cmake -B build -DPICO_SDK_PATH=$PICO_SDK_PATH
+        version=$(sed -n 's/^set(JETKVM_VERSION \([0-9.]*\))$/\1/p' CMakeLists.txt)
+        if [ "$GITHUB_REF_TYPE" = tag ]; then
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in CMakeLists.txt"
+            exit 1
+          fi
+          suffix=
+        else
+          suffix=-dev$(date -u +%Y%m%d%H%M)
+        fi
+        cmake -B build -DPICO_SDK_PATH=$PICO_SDK_PATH -DJETKVM_VERSION_SUFFIX=$suffix
         make -C build -j$(nproc)
 
     - name: Verify build artifacts

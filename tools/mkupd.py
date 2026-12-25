@@ -23,6 +23,7 @@ DESC_MAGIC = 0x31584344
 DESC_KEEPS_PWR = 1
 DESC_VERSION = 0x1c
 DESC_SIZE = 0x2c
+FULL_VERSION = 0x30
 MARK_OFFSET = 512 * 1024 + 4096
 STAGE_OFFSET = 512 * 1024 + 8192
 
@@ -54,7 +55,10 @@ def make_upd(app):
 
 
 def version_of(upd):
-    return upd[DESC_VERSION:DESC_VERSION + 16].split(b"\0")[0].decode()
+    field = upd[FULL_VERSION:FULL_VERSION + 32]
+    if field[0] in (0x00, 0xff):            # made before 0.4.0
+        field = upd[DESC_VERSION:DESC_VERSION + 16]
+    return field.split(b"\0")[0].decode()
 
 
 def make_uf2(parts):

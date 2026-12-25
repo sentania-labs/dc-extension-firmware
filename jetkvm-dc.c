@@ -4,6 +4,7 @@
 #include "pico/stdlib.h"
 #include "pico/binary_info.h"
 #include "hardware/watchdog.h"
+#include "hardware/structs/vreg_and_chip_reset.h"
 #include "hardware/uart.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
@@ -12,6 +13,7 @@
 #include "hardware/sync.h"
 #include "driver_ina219.h"
 #include "flash_store.h"
+#include "stats.h"
 #include "uart_update.h"
 #include "update_image.h"
 
@@ -36,6 +38,10 @@
 #define JETKVM_VERSION PICO_PROGRAM_VERSION_STRING
 #else
 #define JETKVM_VERSION "unknown"
+#endif
+
+#ifndef JETKVM_DESC_VERSION
+#define JETKVM_DESC_VERSION JETKVM_VERSION
 #endif
 
 #ifdef PICO_PROGRAM_BUILD_DATE
@@ -91,6 +97,7 @@ static int uart_buf_pos = 0;
 
 void set_power_pin(bool value){
     gpio_put(PWR_PIN, value);
+    stats_power_command(value);
     set_power_state(value);
 }
 
@@ -146,15 +153,24 @@ void upd_send(const char *line)
     uart_puts(UART_ID, line);
 }
 
+void stats_send(const char *line)
+{
+    uart_puts(UART_ID, line);
+}
+
 // Installs the staged firmware and starts it. The power pin is not touched and
 // nothing may interrupt: the interrupt handlers are in the flash that is rewritten.
 void upd_apply_staged()
 {
     uart_tx_wait_blocking(UART_ID);
+    stats_before_apply(time_us_64());
     uint32_t ints = save_and_disable_interrupts();
     upd_apply();
     restore_interrupts(ints);
 }
+
+// When the last character of an update command arrived
+static volatile uint32_t upd_rx_ms;
 
 void on_uart_rx()
 {
@@ -162,6 +178,11 @@ void on_uart_rx()
     {
         uint8_t ch = uart_getc(UART_ID);
         bool not_for_us = upd_rx_char(ch);
+        if (not_for_us)
+        {
+            upd_rx_ms = to_ms_since_boot(get_absolute_time());
+        }
+        not_for_us |= stats_rx_char(ch);
 
         if (uart_buf_pos < UART_BUF_SIZE - 1)
         {
@@ -185,6 +206,11 @@ static ina219_handle_t ina219;
 // A sensor or bus that does not answer must not stop the main loop (update commands
 // and the transfer timeout run there). A transfer takes well under 1 ms.
 #define INA219_I2C_TIMEOUT_US 20000
+
+// For the samples between two readings (sample_poll)
+#define INA219_ADDR     0x40
+#define INA219_REG_BUS  0x02
+#define INA219_REG_AMPS 0x04
 
 uint8_t ina219_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len) {
     printf("ina219: i2c read %d bytes from reg 0x%02x addr %d\n", len, reg, addr);
@@ -332,11 +358,76 @@ ina219_i2c_init();
     return 0;
 }
 
+static bool power_ready;            // power_init() went through
+static int sample_errors;           // in a row, sampling stops at SAMPLE_ERRORS_MAX
+static uint64_t next_sample_us;
+
+#define SAMPLE_ERRORS_MAX 2
+#define SAMPLE_TIME_US    2500      // a sample takes about 1 ms, it must not delay a reading
+
+// Registers of the sensor to units: bus voltage 4 mV per bit from bit 3, current
+// 160 mV / 10 mOhm / 32768 = 488.28125 uA per bit (see power_init). "seq" is
+// stats_power_seq() from before the read: if the output was switched during the read
+// the values belong to neither state.
+static void sample_done(uint8_t seq, uint16_t bus_mv, int16_t current_raw)
+{
+    bool out_on = gpio_get(PWR_PIN);
+    if (seq == stats_power_seq())
+    {
+        stats_sample(time_us_64(), out_on, bus_mv, (int32_t)current_raw * 15625 / 32);
+    }
+}
+
+// Reads one register without a line on the debug output
+static bool sample_register(uint8_t reg, uint16_t *value)
+{
+    uint8_t buf[2];
+    if (i2c_write_timeout_us(i2c0, INA219_ADDR, &reg, 1, true, INA219_I2C_TIMEOUT_US) != 1 ||
+        i2c_read_timeout_us(i2c0, INA219_ADDR, buf, 2, false, INA219_I2C_TIMEOUT_US) != 2)
+    {
+        return false;
+    }
+    *value = (uint16_t)(buf[0] << 8 | buf[1]);
+    return true;
+}
+
+// Samples between two readings. The power register is not read: that would clear the
+// "conversion ready" bit the next reading checks. A sensor that does not answer costs
+// time, so sampling stops then until a reading went through again.
+static void sample_poll(int64_t until_reading_us)
+{
+    uint64_t now = time_us_64();
+    uint16_t bus, current;
+
+    if (!power_ready || sample_errors >= SAMPLE_ERRORS_MAX || now < next_sample_us || until_reading_us < SAMPLE_TIME_US)
+    {
+        return;
+    }
+    next_sample_us += STATS_SAMPLE_US;
+    if (next_sample_us <= now)
+    {
+        next_sample_us = now + STATS_SAMPLE_US;
+    }
+
+    uint8_t seq = stats_power_seq();
+    if (!sample_register(INA219_REG_BUS, &bus) || !sample_register(INA219_REG_AMPS, &current))
+    {
+        sample_errors++;
+        return;
+    }
+    sample_errors = 0;
+    if (!(bus & 1))                 // math overflow: the current is not valid
+    {
+        sample_done(seq, (uint16_t)((bus >> 3) * 4), (int16_t)current);
+    }
+}
+
 uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
 {
     uint8_t res;
     int16_t s_raw;
     uint16_t u_raw;
+    uint8_t seq = stats_power_seq();
 
     /* read bus voltage */
     res = ina219_read_bus_voltage(&ina219, (uint16_t *)&u_raw, mV);
@@ -351,6 +442,7 @@ uint8_t ina219_basic_read(float *mV, float *mA, float *mW)
     {
         return 1;
     }
+    sample_done(seq, (uint16_t)(u_raw * 4), s_raw);
     
     /* read power */
     res = ina219_read_power(&ina219, (uint16_t *)&u_raw, mW);
@@ -395,13 +487,18 @@ PICO_RUNTIME_INIT_FUNC_HW(pwr_keep_early_resets, PICO_RUNTIME_INIT_EARLY_RESETS)
 // What this firmware says about itself in its update image. The updater and the first
 // stage refuse an image without it. It names the function above, so it cannot be
 // built without it; tools/check_image.py checks the rest in the build.
-_Static_assert(sizeof(JETKVM_VERSION) <= 16, "version string too long for the update image");
+// The version field in the descriptor has 16 characters and cannot grow (the first stage
+// of boards in use reads what is behind it). A development build has a longer version: it
+// says "x.y.z-dev" there, and in full in the field behind the descriptor.
+_Static_assert(sizeof(JETKVM_DESC_VERSION) <= 16, "version string too long for the update image");
+_Static_assert(sizeof(JETKVM_VERSION) <= 32, "version string too long for the update image");
 static const upd_desc_t upd_desc __attribute__((section(".upd_desc"), used)) = {
     UPD_DESC_MAGIC,
     UPD_DESC_KEEPS_PWR,
     pwr_keep_early_resets,
-    JETKVM_VERSION
+    JETKVM_DESC_VERSION
 };
+static const char upd_version[32] __attribute__((section(".upd_version"), used)) = JETKVM_VERSION;
 
 // After a reset the pin gets its stored state, level first and then the driver.
 // After an update it is left as it is.
@@ -421,6 +518,50 @@ static void power_pin_restore()
     }
     gpio_set_dir(PWR_PIN, GPIO_OUT);
     gpio_set_function(PWR_PIN, GPIO_FUNC_SIO);
+}
+
+// Why this firmware was started, for the start history. The watchdog comes before the
+// reset reason of the chip: that one keeps its value through a watchdog reset.
+static stats_start_t start_kind()
+{
+    uint32_t chip = vreg_and_chip_reset_hw->chip_reset;
+    if (pwr_pin_held)
+    {
+        return STATS_START_JUMP;
+    }
+    if (watchdog_caused_reboot())
+    {
+        return STATS_START_WATCHDOG;
+    }
+    if (chip & VREG_AND_CHIP_RESET_CHIP_RESET_HAD_POR_BITS)
+    {
+        return STATS_START_POWER;
+    }
+    if (chip & VREG_AND_CHIP_RESET_CHIP_RESET_HAD_RUN_BITS)
+    {
+        return STATS_START_RUN;
+    }
+    return STATS_START_OTHER;
+}
+
+#define REPLY_TIME_US   15000       // no reply so close to the next reading that it is late
+#define SAVE_TIME_US    600000      // a sector erase takes at most 400 ms
+
+// Commands and saves of the reports, in the time between two readings
+static void stats_task(int64_t until_reading_us)
+{
+    if (until_reading_us >= REPLY_TIME_US)
+    {
+        stats_poll(time_us_64());
+    }
+    // A save turns the interrupts off for some ms, a few times a day for about 50 ms. A
+    // short command waits in the UART FIFO that long, a data line of an update does not.
+    uint32_t last_rx = upd_rx_ms;       // before the clock: the interrupt may set it any time
+    bool transfer = upd_active() && to_ms_since_boot(get_absolute_time()) - last_rx < UPD_TIMEOUT_MS;
+    if (until_reading_us >= SAVE_TIME_US && !transfer)
+    {
+        stats_save_if_due(time_us_64());
+    }
 }
 
 int main()
@@ -454,14 +595,20 @@ int main()
 
     // First start of a firmware that came over the UART: report, and only when the
     // line is out clear the marker. A power cut in between sends it again.
-    if (upd_marker_pending())
+    // The marker also says how this firmware got here, so that is noted in between.
+    bool installed = upd_marker_pending();
+    if (installed)
     {
         uart_send_version();
         uart_tx_wait_blocking(UART_ID);
+    }
+    stats_init(start_kind(), time_us_64());
+    if (installed)
+    {
         upd_marker_clear();
     }
 
-    power_init();
+    power_ready = power_init() == 0;
 
     float voltage;
     float current;
@@ -483,6 +630,7 @@ int main()
             char uart_msg[128];
             snprintf(uart_msg, sizeof(uart_msg), "%d;%.2f;%.2f;%.2f;%d\n", power_state, voltage, current, power, restore_mode);
             uart_puts(UART_ID, uart_msg);
+            sample_errors = 0;
         } else {
             printf("Error reading INA219\n");
             uart_puts(UART_ID, "Error reading INA219\n");
@@ -492,6 +640,8 @@ int main()
         while (!time_reached(next_reading))
         {
             upd_poll(to_ms_since_boot(get_absolute_time()));
+            sample_poll(absolute_time_diff_us(get_absolute_time(), next_reading));
+            stats_task(absolute_time_diff_us(get_absolute_time(), next_reading));
             sleep_ms(1);
         }
     }
