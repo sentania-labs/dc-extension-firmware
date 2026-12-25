@@ -11,6 +11,7 @@ uint8_t fake_flash[FAKE_FLASH_SIZE];
 long fake_ops;
 long fake_cut_at = -1;
 long fake_fail_at = -1;
+bool fake_cut_keeps;
 jmp_buf fake_power_loss;
 
 static uint32_t rnd_state = 1;
@@ -29,6 +30,7 @@ void fake_flash_reset(uint32_t seed)
     fake_ops = 0;
     fake_cut_at = -1;
     fake_fail_at = -1;
+    fake_cut_keeps = false;
     rnd_state = seed * 2654435761u + 1;
 }
 
@@ -46,6 +48,10 @@ void fake_erase(uint32_t offs, uint32_t count)
     check_range(offs, count, UPD_SECTOR_SIZE);
     if (fake_ops++ == fake_cut_at)
     {
+        if (fake_cut_keeps)
+        {
+            longjmp(fake_power_loss, 1);
+        }
         // An erase that lost power leaves anything, or everything as it was
         if (rnd() & 1)
         {
@@ -69,6 +75,10 @@ void fake_program(uint32_t offs, const uint8_t *data, uint32_t count)
     }
     if (fake_ops++ == fake_cut_at)
     {
+        if (fake_cut_keeps)
+        {
+            longjmp(fake_power_loss, 1);
+        }
         // A program that lost power: some bytes done, one half done
         uint32_t done = rnd() % count;
         for (uint32_t i = 0; i < done; i++)

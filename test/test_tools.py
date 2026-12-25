@@ -21,13 +21,15 @@ MARK_OFFSET = 0x81000
 STAGE_OFFSET = 0x82000
 
 
-def make_app(version=b"1.2.3", desc=True):
+def make_app(version=b"1.2.3", desc=True, full=None):
     """A firmware binary as the linker script makes it: header without size and crc,
     what the firmware says about itself, filled up to the vector table"""
     body = struct.pack("<II", 0x20042000, 0x100081f7) + bytes((i * 5 + (i >> 7)) & 0xff for i in range(30000))
     head = b"JKDC" + struct.pack("<III", 1, 0, 0)
     if desc:
         head += struct.pack("<III16sI", 0x31584344, 1, 0x10008231, version, 256 + len(body))
+        if full:
+            head += struct.pack("<32s", full)       # not in every image
     return bytearray(head + b"\xff" * (256 - len(head)) + body)
 
 
@@ -171,9 +173,35 @@ def run_tests(sim, path):
     r = run(SEND + ["--sim", "%s --flash-out %s" % (sim, path("flash.bin")), path("fw.upd")])
     check(r.returncode == 0 and "running: EXTVER;jetkvm-dc;1.2.3" in r.stdout,
           "update goes through, the version in the image is reported")
+    # Two builds of the same base version. The simulated board runs the stock version first.
+    dev = b"0.2.0-dev202601020000"
+    with open(path("dev.bin"), "wb") as f:
+        f.write(make_app(b"0.2.0-dev", full=dev))
+    r = run(MKUPD + [path("dev.bin"), path("dev.upd")])
+    check(r.returncode == 0 and "version 0.2.0-dev202601020000," in r.stdout, "mkupd.py names the full version")
+    r = run(SEND + ["--sim", sim, path("dev.upd")])
+    check(r.returncode == 0 and "running: EXTVER;jetkvm-dc;0.2.0-dev202601020000" in r.stdout,
+          "a build is checked by its full version")
+    r = run(SEND + ["--sim", "%s --report-version 0.2.0-dev202601010000" % sim, path("dev.upd")])
+    check(r.returncode != 0, "another build of the same base version after UPD_APPLY is a failure")
+    # Nothing compares versions: a board that runs the later build takes the earlier one
+    with open(path("early.bin"), "wb") as f:
+        f.write(make_app(b"0.2.0-dev", full=b"0.2.0-dev202601010000"))
+    check(run(MKUPD + [path("early.bin"), path("early.upd")]).returncode == 0, "mkupd.py makes the earlier build")
+    for name, before, after in (("early.upd", "0.2.0-dev202601020000", "0.2.0-dev202601010000"),
+                                ("dev.upd", "0.2.0-dev202601010000", "0.2.0-dev202601020000"),
+                                ("dev.upd", "0.2.0-dev202601020000", "0.2.0-dev202601020000")):
+        r = run(SEND + ["--sim", "%s --version %s" % (sim, before), path(name)])
+        check(r.returncode == 0 and "running: EXTVER;jetkvm-dc;%s\n" % after in r.stdout,
+              "%s installs over %s" % (after, before))
+
+    # The reports of the simulated firmware, as a KVM asks for them
+    r = subprocess.run([sim], input="\nSTAT_INFO\n", capture_output=True, text=True)
+    check("STAT;INFO;1;5;600;8;90;30;5000\n" in r.stdout, "the simulated firmware answers STAT_INFO")
+
     r = run(SEND + ["--sim", "%s --report-version 0.2.0" % sim, path("fw.upd")])
     check(r.returncode != 0 and "reports 'EXTVER;jetkvm-dc;0.2.0'" in r.stderr,
-          "the old version after UPD_APPLY is a failure")
+          "the version from before after UPD_APPLY is a failure")
     r = run(SEND + ["--sim", "%s --report-version '1.2.3;x'" % sim, path("fw.upd")])
     check(r.returncode != 0, "a malformed EXTVER line after UPD_APPLY is a failure")
     flash = open(path("flash.bin"), "rb").read()

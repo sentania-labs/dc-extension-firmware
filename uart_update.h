@@ -23,6 +23,7 @@ void upd_poll(uint32_t now_ms);
 
 // Provided by the firmware
 void upd_send(const char *line);
+void upd_before_apply(void);        // right before UPD_APPLY is acknowledged, bounded: the KVM waits
 void upd_apply_staged(void);
 
 #endif // UART_UPDATE_H
