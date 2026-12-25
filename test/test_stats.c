@@ -149,7 +149,7 @@ static void clear_ram(void)
     load_ma = 0;
     dirty = false;
     rx_pos = 0;
-    rx_bad = line_ready = false;
+    rx_bad = rx_long = line_ready = false;
 }
 
 // A start of the firmware, as main() does it
@@ -210,6 +210,11 @@ static void test_commands(void)
     IS("STAT_START;-1", "STAT;ERR;index");
     IS("STAT_START;00", "STAT;ERR;index");
     IS("STAT_START;x", "STAT;ERR;index");
+    IS("STAT_START;12345678901234567890", "STAT;ERR;index");       // 31, 32 and 33 characters
+    IS("STAT_START;123456789012345678901", "STAT;ERR;index");
+    IS("STAT_START;1234567890123456789012", "STAT;ERR;index");
+    IS("STAT_START;0000000000000000000000000000000000000000000000000000000000000000000000000000000000", "STAT;ERR;index");
+    IS("STAT_START;0", "STAT;START;0;1;power;-1");
 
     // Not a command: no reply
     static const char *const unknown[] = { "STAT_", "STAT_FOO", "STAT_INFO ", "STAT_INFO\r", "STAT_INFO;1", "STAT_START",
@@ -879,6 +884,22 @@ static void test_save_power_loss(void)
     CHECK(fake_ops - ops == 1);
     clear_ram();
     CHECK(rec_load() && rec.energy_uwh == 777);
+    rec.energy_uwh = 778;
+    rec_save(now);
+
+    // The number of the records wraps
+    memset(fake_flash + STATS_FLASH_OFFSET, 0xff, STATS_FLASH_SECTORS * UPD_SECTOR_SIZE);
+    rec.seq = UINT32_MAX - 1;
+    for (int i = 0; i < 2 * REC_COUNT; i++)
+    {
+        rec.energy_uwh = 100000 + (uint64_t)i;
+        rec_save(now);
+        clear_ram();
+        CHECK(rec_load() && rec.energy_uwh == 100000 + (uint64_t)i);
+        CHECK(rec.seq == UINT32_MAX + (uint32_t)i);
+    }
+    rec.energy_uwh = 777;
+    rec_save(now);
     rec.energy_uwh = 778;
     rec_save(now);
 

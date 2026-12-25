@@ -7,7 +7,7 @@
 // ---- Stored state ----------------------------------------------------------------
 //
 // A log of whole records over four sectors: the valid record with the highest number
-// is the state. A sector is erased when the log enters it, the newest record is in the
+// is the state (the numbers may wrap). A sector is erased when the log enters it, the newest record is in the
 // sector before then, so a power cut at any moment leaves the last or the one before.
 
 #define REC_MAGIC       0x31534344      // "DCS1"
@@ -69,7 +69,7 @@ static bool rec_load(void)
     {
         record_t r;
         memcpy(&r, upd_flash_ptr(rec_offset(pos)), sizeof(r));
-        if (r.magic != REC_MAGIC || (found && r.seq <= rec.seq) ||
+        if (r.magic != REC_MAGIC || (found && (int32_t)(r.seq - rec.seq) <= 0) ||
             upd_crc32(0, (const uint8_t *)&r, offsetof(record_t, crc)) != r.crc)
         {
             continue;
@@ -632,6 +632,7 @@ void stats_before_apply(uint64_t now_us)
 static char rx_buf[LINE_SIZE];
 static int rx_pos;
 static bool rx_bad;
+static bool rx_long;
 static char line_buf[LINE_SIZE];
 static volatile bool line_ready;
 
@@ -642,6 +643,11 @@ bool stats_rx_char(char ch)
         bool ours = rx_pos >= 5 && memcmp(rx_buf, "STAT_", 5) == 0;
         bool last = rx_pos == 8 && memcmp(rx_buf, "UPD_LAST", 8) == 0;
         // A command that arrives before the last one was run is dropped
+        // A long line is none, except for an index that has too many digits
+        if (rx_long && memcmp(rx_buf, "STAT_START;", 11) != 0)
+        {
+            rx_bad = true;
+        }
         if ((ours || last) && !rx_bad && !line_ready)
         {
             rx_buf[rx_pos] = '\0';
@@ -650,15 +656,20 @@ bool stats_rx_char(char ch)
         }
         rx_pos = 0;
         rx_bad = false;
+        rx_long = false;
         return ours;
     }
-    if (rx_pos < LINE_SIZE - 1 && ch != '\0')
+    if (ch == '\0')
+    {
+        rx_bad = true;
+    }
+    else if (rx_pos < LINE_SIZE - 1)
     {
         rx_buf[rx_pos++] = ch;
     }
     else
     {
-        rx_bad = true;                  // too long for a command, or a zero character
+        rx_long = true;
     }
     return rx_pos >= 5 && memcmp(rx_buf, "STAT_", 5) == 0;
 }
