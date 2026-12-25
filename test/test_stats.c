@@ -149,7 +149,8 @@ static void clear_ram(void)
     load_ma = 0;
     dirty = false;
     rx_pos = 0;
-    rx_bad = rx_long = line_ready = false;
+    rx_bad = rx_long = false;
+    lines_in = lines_out = 0;
 }
 
 // A start of the firmware, as main() does it
@@ -228,6 +229,7 @@ static void test_commands(void)
     // Which lines are kept from the other command handling
     CHECK(feed("STAT_FOO\n") && !feed("PWR_ON\n") && !feed("\n") && !feed("UPD_LAST\n"));
     stats_poll(now);
+    stats_poll(now);
     CHECK(!stats_rx_char('S') && !stats_rx_char('T') && !stats_rx_char('A') && !stats_rx_char('T'));
     CHECK(stats_rx_char('_') && stats_rx_char('I'));
     for (int i = 0; i < 1000; i++)          // a line without end, also over the 128 characters of the stock buffer
@@ -238,17 +240,28 @@ static void test_commands(void)
     sent_count = 0;
     stats_poll(now);
     CHECK(sent_count == 0);
-    // Zero character, dropped second command, nothing is sent from the interrupt
+    // Zero character, nothing is sent from the interrupt
     for (const char *s = "STAT_INFO"; *s; s++) stats_rx_char(*s);
     stats_rx_char('\0');
     stats_rx_char('\n');
     stats_poll(now);
     CHECK(sent_count == 0);
-    feed("STAT_ENERGY\nSTAT_INFO\n");
-    CHECK(sent_count == 0);
-    stats_poll(now);
-    stats_poll(now);
-    CHECK(sent_count == 1 && strncmp(sent, "STAT;ENERGY", 11) == 0);
+    // Commands that arrive while the main loop is busy: four wait and are answered in turn,
+    // one in each call, more are dropped. Often enough for the counters to wrap.
+    for (int i = 0; i < 100; i++)
+    {
+        static const char *const reply[] = { "STAT;ENERGY;", "STAT;INFO;", "STAT;UPD_LAST;", "STAT;LOAD;" };
+        sent_count = 0;
+        feed("\nSTAT_ENERGY\n\nSTAT_INFO\n\nUPD_LAST\n\nSTAT_LOAD\n\nSTAT_CLEAR\n");
+        CHECK(sent_count == 0);
+        for (int n = 0; n < 4; n++)
+        {
+            stats_poll(now);
+            CHECK(sent_count == n + 1 && strncmp(sent, reply[n], strlen(reply[n])) == 0);
+        }
+        stats_poll(now);
+        CHECK(sent_count == 4);
+    }
 
     // The update code gives no reply to UPD_LAST, and takes the line
     bool taken = false;

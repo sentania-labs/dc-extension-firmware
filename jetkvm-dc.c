@@ -115,6 +115,11 @@ void uart_send_version() {
     uart_puts(UART_ID, version_str);
 }
 
+// Readings and reports. VERSION is answered from the interrupt: while one of these lines is
+// on its way out the answer waits until it is complete, or both would be unreadable.
+static volatile bool line_out;
+static volatile bool version_waits;
+
 void on_uart_line(const char *line)
 {
     // No output to USB from the interrupt while an update is received: it can wait
@@ -145,7 +150,11 @@ void on_uart_line(const char *line)
     else if (strcmp(line, "RESTORE_MODE_LAST_STATE\n") == 0) {
         set_restore_mode(RESTORE_MODE_LAST_STATE);
     } else if (strcmp(line, "VERSION\n") == 0) {
-        uart_send_version();
+        if (line_out) {
+            version_waits = true;
+        } else {
+            uart_send_version();
+        }
     }
 }
 
@@ -154,9 +163,28 @@ void upd_send(const char *line)
     uart_puts(UART_ID, line);
 }
 
+static void uart_send_line(const char *line)
+{
+    line_out = true;
+    uart_puts(UART_ID, line);
+    while (true)
+    {
+        uint32_t ints = save_and_disable_interrupts();
+        bool send_version = version_waits;
+        version_waits = false;
+        line_out = send_version;
+        restore_interrupts(ints);
+        if (!send_version)
+        {
+            break;
+        }
+        uart_send_version();
+    }
+}
+
 void stats_send(const char *line)
 {
-    uart_puts(UART_ID, line);
+    uart_send_line(line);
 }
 
 // Takes at most one sector erase and three page programs, about 0.4 s
@@ -588,11 +616,11 @@ int main()
             printf("Power: %.2f mW\n", power);
             char uart_msg[128];
             snprintf(uart_msg, sizeof(uart_msg), "%d;%.2f;%.2f;%.2f;%d\n", power_state, voltage, current, power, restore_mode);
-            uart_puts(UART_ID, uart_msg);
+            uart_send_line(uart_msg);
             sampler_reading_done(true);
         } else {
             printf("Error reading INA219\n");
-            uart_puts(UART_ID, "Error reading INA219\n");
+            uart_send_line("Error reading INA219\n");
             sampler_reading_done(false);
         }
 

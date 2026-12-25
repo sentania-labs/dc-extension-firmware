@@ -628,13 +628,17 @@ void stats_before_apply(uint64_t now_us)
 // ---- Commands -----------------------------------------------------------------------
 
 #define LINE_SIZE 32
+#define LINES     4                     // power of two: the counters below wrap
 
 static char rx_buf[LINE_SIZE];
 static int rx_pos;
 static bool rx_bad;
 static bool rx_long;
-static char line_buf[LINE_SIZE];
-static volatile bool line_ready;
+// Complete commands, answered in turn. The main loop can be busy for some time (a reading,
+// a save), and whoever sends the second one may not know of the first.
+static char line_buf[LINES][LINE_SIZE];
+static volatile uint8_t lines_in;       // written by the interrupt
+static volatile uint8_t lines_out;      // written by the main loop
 
 bool stats_rx_char(char ch)
 {
@@ -642,17 +646,17 @@ bool stats_rx_char(char ch)
     {
         bool ours = rx_pos >= 5 && memcmp(rx_buf, "STAT_", 5) == 0;
         bool last = rx_pos == 8 && memcmp(rx_buf, "UPD_LAST", 8) == 0;
-        // A command that arrives before the last one was run is dropped
+        // A command that arrives while LINES of them wait is dropped
         // A long line is none, except for an index that has too many digits
         if (rx_long && memcmp(rx_buf, "STAT_START;", 11) != 0)
         {
             rx_bad = true;
         }
-        if ((ours || last) && !rx_bad && !line_ready)
+        if ((ours || last) && !rx_bad && (uint8_t)(lines_in - lines_out) < LINES)
         {
             rx_buf[rx_pos] = '\0';
-            memcpy(line_buf, rx_buf, sizeof(line_buf));
-            line_ready = true;
+            memcpy(line_buf[lines_in % LINES], rx_buf, LINE_SIZE);
+            lines_in++;
         }
         rx_pos = 0;
         rx_bad = false;
@@ -765,9 +769,9 @@ static void on_line(const char *line, uint64_t now_us)
 void stats_poll(uint64_t now_us)
 {
     load_update(now_us);
-    if (line_ready)
+    if (lines_out != lines_in)          // one at a time, the next reading may be due
     {
-        on_line(line_buf, now_us);
-        line_ready = false;
+        on_line(line_buf[lines_out % LINES], now_us);
+        lines_out++;
     }
 }
