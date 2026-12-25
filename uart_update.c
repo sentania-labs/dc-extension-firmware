@@ -319,6 +319,9 @@ static void on_apply(void)
         reply_err("flash");
         return;
     }
+    // Whatever has to be saved is saved now. From the acknowledgement on nothing is written
+    // but the marker and the firmware.
+    upd_before_apply();
     upd_send("UPD;OK;APPLYING\n");
     upd_apply_staged();
 }

@@ -29,6 +29,10 @@ void upd_send(const char *line)
     sent_count++;
 }
 
+void upd_before_apply(void)
+{
+}
+
 void upd_apply_staged(void)
 {
     apply_calls++;

@@ -158,12 +158,24 @@ void stats_send(const char *line)
     uart_puts(UART_ID, line);
 }
 
+// Takes at most one sector erase and three page programs, about 0.4 s
+void upd_before_apply(void)
+{
+    stats_before_apply(time_us_64());
+}
+
+// First start of a firmware that came over the UART: the line that ends the update
+void stats_report_install(void)
+{
+    uart_send_version();
+    uart_tx_wait_blocking(UART_ID);
+}
+
 // Installs the staged firmware and starts it. The power pin is not touched and
 // nothing may interrupt: the interrupt handlers are in the flash that is rewritten.
 void upd_apply_staged()
 {
     uart_tx_wait_blocking(UART_ID);
-    stats_before_apply(time_us_64());
     uint32_t ints = save_and_disable_interrupts();
     upd_apply();
     restore_interrupts(ints);
@@ -593,20 +605,7 @@ int main()
     irq_set_enabled(UART_IRQ, true);
     uart_set_irq_enables(UART_ID, true, false);
 
-    // First start of a firmware that came over the UART: report, and only when the
-    // line is out clear the marker. A power cut in between sends it again.
-    // The marker also says how this firmware got here, so that is noted in between.
-    bool installed = upd_marker_pending();
-    if (installed)
-    {
-        uart_send_version();
-        uart_tx_wait_blocking(UART_ID);
-    }
-    stats_init(start_kind(), time_us_64());
-    if (installed)
-    {
-        upd_marker_clear();
-    }
+    stats_start(start_kind(), time_us_64());
 
     power_ready = power_init() == 0;
 

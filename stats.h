@@ -46,9 +46,10 @@ typedef enum {
     STATS_START_JUMP
 } stats_start_t;
 
-// Once per start, before the install marker is cleared: reads the stored state, counts
-// the start and saves.
-void stats_init(stats_start_t kind, uint64_t now_us);
+// Once per start. First start of a firmware that came over the UART: reports it, and only
+// when the line is out clears the install marker. A power cut in between sends it again.
+// Only then the stored state is read, the start counted and saved.
+void stats_start(stats_start_t kind, uint64_t now_us);
 
 // Interrupt: PWR_ON or PWR_OFF was carried out
 void stats_power_command(bool on);
@@ -69,10 +70,11 @@ void stats_poll(uint64_t now_us);
 // once in 32 saves, a few ms otherwise): saves if it is due. Returns true if it did.
 bool stats_save_if_due(uint64_t now_us);
 
-// Before the staged image is installed: saves, so that nothing is lost by the update
+// Before UPD_APPLY is acknowledged: saves, so that nothing is lost by the update
 void stats_before_apply(uint64_t now_us);
 
 // Provided by the firmware
 void stats_send(const char *line);
+void stats_report_install(void);    // returns when the line is out
 
 #endif // STATS_H

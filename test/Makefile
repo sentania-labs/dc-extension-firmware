@@ -21,6 +21,7 @@ $(BUILD)/test_stats: test_stats.c fake_flash.c fake_flash.h ../stats.c ../stats.
 test: $(BUILD)/test_update $(BUILD)/test_stats $(BUILD)/upd_sim
 	$(BUILD)/test_update
 	$(BUILD)/test_stats
+	$(BUILD)/test_stats budget
 	python3 test_tools.py $(BUILD)
 
 clean:

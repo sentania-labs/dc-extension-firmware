@@ -40,7 +40,8 @@ typedef struct {
     uint32_t last_crc;                  // the image last_how is about
     uint8_t last_how;
     uint8_t last_starts;
-    uint8_t reserved[22];
+    uint8_t hand_flashed;               // marker and staging area were as a hand flash leaves them
+    uint8_t reserved[21];
     uint32_t crc;
 } record_t;
 
@@ -134,8 +135,20 @@ static void rec_save(uint64_t now_us)
 // ---- Start: history and how the firmware was installed ----------------------------
 
 // Byte of the marker sector in which the first stage clears one bit for every start of
-// a firmware that did not report yet (MARK_TRIALS in update_image.c)
+// a firmware that did not report yet (MARK_TRIALS in update_image.c). The marker itself
+// is in front of it.
 #define MARK_TRIALS_OFFSET  32
+
+// Ends the install, as upd_marker_clear() with one program of the same page. The count of
+// the first stage is left as it is: so it is still known how the install ended if power is
+// lost before that is saved. Every firmware takes a marker without its magic for none.
+static void marker_clear(void)
+{
+    uint8_t page[UPD_PAGE_SIZE];
+    memset(page, 0xff, sizeof(page));
+    memset(page, 0, MARK_TRIALS_OFFSET);
+    upd_flash_program(UPD_MARK_OFFSET, page);
+}
 
 static uint32_t image_crc_at(uint32_t offs)
 {
@@ -173,35 +186,42 @@ static void range_reset(range_t *r)
     r->sags = 0;
 }
 
-static void find_last_install(stats_start_t kind, uint32_t running)
+static bool is_hand_flashed(void)
 {
-    if (upd_marker_pending())
-    {
-        uint8_t trials = upd_flash_ptr(UPD_MARK_OFFSET)[MARK_TRIALS_OFFSET];
-        int starts = 0;
-        for (int i = 0; i < 8; i++)
-        {
-            starts += !((trials >> i) & 1);
-        }
-        bool installed = memcmp(upd_flash_ptr(UPD_APP_OFFSET), upd_flash_ptr(UPD_STAGE_OFFSET), UPD_HEADER_SIZE) == 0;
+    return is_blank(UPD_MARK_OFFSET, UPD_PAGE_SIZE) && is_blank(UPD_STAGE_OFFSET, UPD_HEADER_SIZE);
+}
 
+// "installed": the marker was pending at this start, it is cleared by now
+static void find_last_install(bool installed, stats_start_t kind, uint32_t running)
+{
+    uint8_t trials = upd_flash_ptr(UPD_MARK_OFFSET)[MARK_TRIALS_OFFSET];
+    bool is_staged = memcmp(upd_flash_ptr(UPD_APP_OFFSET), upd_flash_ptr(UPD_STAGE_OFFSET), UPD_HEADER_SIZE) == 0;
+    int starts = 0;
+
+    for (int i = 0; i < 8; i++)
+    {
+        starts += !((trials >> i) & 1);
+    }
+    if (installed && (!is_staged || (starts == 0 && kind != STATS_START_JUMP)))
+    {
         // The first stage counts every start of an installed image. Without a count and
         // without a jump it refused the staged image and started what was there.
-        rec.last_how = !installed ? LAST_FAILED :
-                       starts > 0 ? LAST_FINISHED :
-                       kind == STATS_START_JUMP ? LAST_JUMP : LAST_FAILED;
-        rec.last_starts = rec.last_how == LAST_FINISHED ? (uint8_t)starts : 0;
-        rec.last_crc = running;
+        rec.last_how = LAST_FAILED;
+        rec.last_starts = 0;
     }
-    else if (rec.last_crc != running ||
-             (is_blank(UPD_MARK_OFFSET, UPD_PAGE_SIZE) && is_blank(UPD_STAGE_OFFSET, UPD_HEADER_SIZE)))
+    else if (installed || (is_staged && (rec.next_crc == running || rec.last_crc != running) &&
+                           !is_blank(UPD_MARK_OFFSET, MARK_TRIALS_OFFSET)))
     {
-        // Another firmware than the one noted, or marker and staging area as a flash by
-        // hand leaves them
+        // Now, or at the start before, which lost power before this was saved
+        rec.last_how = starts > 0 ? LAST_FINISHED : LAST_JUMP;
+        rec.last_starts = (uint8_t)starts;
+    }
+    else if (rec.last_crc != running || is_hand_flashed())
+    {
         rec.last_how = LAST_NONE;
         rec.last_starts = 0;
-        rec.last_crc = running;
     }
+    rec.last_crc = running;
 }
 
 // ---- Samples ----------------------------------------------------------------------
@@ -478,26 +498,56 @@ void stats_sample(uint64_t now_us, bool out_on, int32_t mv, int32_t ua)
 
 // ---- Saves --------------------------------------------------------------------------
 
-void stats_init(stats_start_t kind, uint64_t now_us)
+// The time in the record is that of the run before, unless that cannot be known: a flash
+// by hand, or a firmware that does not save ran in between
+static int32_t run_before(bool installed, stats_start_t kind, uint32_t running)
 {
+    // The firmware does not use the watchdog, the USB boot mode ends with it
+    bool by_hand = is_hand_flashed() && (kind == STATS_START_WATCHDOG || !rec.hand_flashed);
+    bool known;
+
+    if (rec.next_crc == running)
+    {
+        known = true;               // saved for the install of this firmware
+    }
+    else if (installed && rec.last_how != LAST_FAILED)
+    {
+        known = false;              // installed by a firmware that does not save
+    }
+    else
+    {
+        // Saved by this firmware. If it was for an install, that one did not happen: its
+        // image is still staged.
+        known = rec.image_crc == running && (rec.next_crc == 0 || rec.next_crc == image_crc_at(UPD_STAGE_OFFSET));
+    }
+    if (by_hand || !known)
+    {
+        return -1;
+    }
+    return rec.uptime_s > INT32_MAX ? INT32_MAX : (int32_t)rec.uptime_s;
+}
+
+void stats_start(stats_start_t kind, uint64_t now_us)
+{
+    // As short as it can be, and no flash operation but the one that clears the marker:
+    // a reset in here counts as a start of a firmware that did not report
+    bool installed = upd_marker_pending();
+    if (installed)
+    {
+        stats_report_install();
+        marker_clear();
+    }
+
     uint32_t running = image_crc_at(UPD_APP_OFFSET);
     int32_t ran = -1;
 
     memset(&rec, 0, sizeof(rec));
     range_reset(&rec.clear);
     bool found = rec_load();
-    find_last_install(kind, running);
-
+    find_last_install(installed, kind, running);
     if (found)
     {
-        // The time in the record is that of the run before, unless a firmware that does
-        // not save ran in between: after an install the record must have been written for
-        // it, otherwise by the same firmware.
-        bool by_update = rec.last_how != LAST_FAILED && upd_marker_pending();
-        if (rec.next_crc == running || (!by_update && rec.image_crc == running))
-        {
-            ran = rec.uptime_s > INT32_MAX ? INT32_MAX : (int32_t)rec.uptime_s;
-        }
+        ran = run_before(installed, kind, running);
     }
     memmove(&rec.ran_s[1], &rec.ran_s[0], sizeof(rec.ran_s) - sizeof(rec.ran_s[0]));
     memmove(&rec.kind[1], &rec.kind[0], sizeof(rec.kind) - sizeof(rec.kind[0]));
@@ -510,6 +560,7 @@ void stats_init(stats_start_t kind, uint64_t now_us)
     }
     rec.image_crc = running;
     rec.next_crc = 0;
+    rec.hand_flashed = is_hand_flashed();
 
     range_reset(&since_start);
     start_us = now_us;

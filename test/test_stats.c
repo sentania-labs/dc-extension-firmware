@@ -41,22 +41,44 @@ void stats_send(const char *line)
     CHECK(strncmp(line, "STAT;", 5) == 0 && len < 200 && strchr(line, '\n') == line + len - 1);
 }
 
+// What the KVM saw of an update, and the flash operations until then
+static bool acked;
+static int reports;
+static long ops_at_ack;
+static long ops_at_report;
+static uint64_t now;
+
 void upd_send(const char *line)
 {
-    (void)line;
     sent_count++;
+    if (strcmp(line, "UPD;OK;APPLYING\n") == 0)
+    {
+        acked = true;
+        ops_at_ack = fake_ops;
+    }
+}
+
+void upd_before_apply(void)
+{
+    stats_before_apply(now);
 }
 
 void upd_apply_staged(void)
 {
+    upd_apply();
+}
+
+void stats_report_install(void)
+{
+    CHECK(upd_marker_pending());
+    reports++;
+    ops_at_report = fake_ops;
 }
 
 void upd_start_app(void)
 {
     start_calls++;
 }
-
-static uint64_t now;
 
 #define SECOND 1000000ull
 #define STEP   STATS_SAMPLE_US
@@ -129,17 +151,12 @@ static void clear_ram(void)
     rx_bad = line_ready = false;
 }
 
-// A start as in main() of the firmware: note it, then clear the marker
+// A start of the firmware, as main() does it
 static void start(stats_start_t kind)
 {
-    bool installed = upd_marker_pending();
     clear_ram();
     now = SECOND;
-    stats_init(kind, now);
-    if (installed)
-    {
-        upd_marker_clear();
-    }
+    stats_start(kind, now);
 }
 
 static uint8_t img_a[IMG_SIZE], img_b[IMG_SIZE], img_c[IMG_SIZE];
@@ -153,6 +170,7 @@ static void setup(uint32_t seed)
     make_image(img_c, 0xc3);
     memcpy(fake_flash + UPD_APP_OFFSET, img_a, IMG_SIZE);
     clear_ram();
+    upd_poll(1000);                         // a command that a power loss interrupted
     start_calls = 0;
 }
 
@@ -859,6 +877,30 @@ static void test_last_install(void)
     start(STATS_START_POWER);
     IS("UPD_LAST", "STAT;UPD_LAST;none;0");
 
+    // The same image by hand: the time before is not known, at this start only. Marker and
+    // staging area were blank already, or not.
+    for (int i = 0; i < 2; i++)
+    {
+        now += 70 * SECOND;
+        CHECK(stats_save_if_due(now));
+        hand_flash(img_b);
+        start(STATS_START_WATCHDOG);
+        CHECK(rec.kind[0] == STATS_START_WATCHDOG && rec.ran_s[0] == -1);
+        now += 70 * SECOND;
+        CHECK(stats_save_if_due(now));
+        start(STATS_START_POWER);
+        CHECK(rec.ran_s[0] == 70);
+        if (i == 0)
+        {
+            // An update in between, and the USB boot mode left by a power cut
+            save_and_install(img_b);
+            start(STATS_START_JUMP);
+            hand_flash(img_b);
+            start(STATS_START_POWER);
+            CHECK(rec.ran_s[0] == -1);
+        }
+    }
+
     // Another firmware by hand, and a transfer before 0.4.0 first runs
     save_and_install(img_c);
     start(STATS_START_JUMP);
@@ -874,12 +916,19 @@ static void test_last_install(void)
     start(STATS_START_POWER);
     IS("UPD_LAST", "STAT;UPD_LAST;finished;3");
 
-    // Power lost after the start was noted and before the marker is cleared
+    // Power lost after the report and before the marker is cleared
     stage(img_a);
     upd_marker_set();
     CHECK(upd_boot_prepare());
-    clear_ram();
-    stats_init(STATS_START_POWER, SECOND);
+    fake_cut_at = fake_ops;
+    fake_cut_keeps = true;
+    if (setjmp(fake_power_loss) == 0)
+    {
+        start(STATS_START_POWER);
+        CHECK(!"no flash operation");
+    }
+    fake_cut_at = -1;
+    fake_cut_keeps = false;
     CHECK(upd_boot_prepare());
     start(STATS_START_POWER);
     IS("UPD_LAST", "STAT;UPD_LAST;finished;2");
@@ -904,65 +953,139 @@ static void test_last_install(void)
     IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
 }
 
-// Power is lost at every flash operation from UPD_APPLY on: save, marker, install, and in
-// the new firmware its save and the marker. What UPD_LAST says has to fit what happened.
+static void base64(const uint8_t *data, int len, char *out)
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < len; i += 3)
+    {
+        uint32_t v = (uint32_t)data[i] << 16 | (uint32_t)(i + 1 < len ? data[i + 1] : 0) << 8 | (i + 2 < len ? data[i + 2] : 0);
+        *out++ = tab[v >> 18];
+        *out++ = tab[(v >> 12) & 63];
+        *out++ = i + 1 < len ? tab[(v >> 6) & 63] : '=';
+        *out++ = i + 2 < len ? tab[v & 63] : '=';
+    }
+    *out = '\0';
+}
+
+static void upd_line(const char *line)
+{
+    for (const char *s = line; *s; s++)
+    {
+        upd_rx_char(*s);
+    }
+    upd_rx_char('\n');
+    upd_poll(1000);
+}
+
+// The image over the UART, up to UPD;OK;VERIFIED
+static void send_image(const uint8_t *img)
+{
+    char line[300];
+    snprintf(line, sizeof(line), "UPD_BEGIN;%d;%08x", IMG_SIZE, upd_crc32(0, img, IMG_SIZE));
+    upd_line(line);
+    for (int offs = 0; offs < IMG_SIZE; offs += UPD_CHUNK_SIZE)
+    {
+        int n = snprintf(line, sizeof(line), "UPD_DATA;%d;", offs);
+        base64(img + offs, IMG_SIZE - offs < UPD_CHUNK_SIZE ? IMG_SIZE - offs : UPD_CHUNK_SIZE, line + n);
+        upd_line(line);
+    }
+    upd_line("UPD_END");
+    CHECK(upd_active());
+}
+
+// Power is lost at every flash operation from UPD_APPLY on, in the order the KVM sees it:
+//   save, "APPLYING" on the wire, marker, install, start, EXTVER on the wire, marker
+//   cleared, save
+// In all variants: log in the middle and at the end of a sector, with and without the
+// operation taking effect in part.
 static void test_last_install_power_loss(void)
 {
-    volatile int jumps = 0, finished = 0, before = 0;
-    for (volatile int fill = 0; fill < 2; fill++)       // log in the middle and at the end of a sector
+    volatile int in_save = 0, in_install = 0, in_clear = 0, in_start_save = 0;
+    for (volatile int variant = 0; variant < 4; variant++)
     {
         for (volatile long cut = 0; ; cut++)
         {
             setup(3000 + (uint32_t)cut);
             hand_flash(img_a);
             start(STATS_START_WATCHDOG);
-            for (int i = 0; i < (fill ? 30 : 3); i++)
+            // The save before the install, or the first of the new firmware, begins a sector
+            int fill = variant & 1 ? 30 - (int)(cut & 1) : 3;
+            for (int i = 0; i < fill; i++)
             {
                 rec_save(now);
             }
-            stage(img_b);
+            send_image(img_b);
+            acked = false;
+            reports = 0;
+            fake_cut_keeps = variant & 2;
             fake_cut_at = fake_ops + cut;
             volatile bool lost = true;
+            volatile long first = fake_ops;
             if (setjmp(fake_power_loss) == 0)
             {
                 now += 100 * SECOND;
-                stats_before_apply(now);
-                upd_apply();
+                upd_line("UPD_APPLY");
                 start(STATS_START_JUMP);
                 lost = false;
             }
             fake_cut_at = -1;
+            fake_cut_keeps = false;
+            long at = first + cut;          // the operation that was cut
+            CHECK(!acked || ops_at_ack - first <= 4);
             if (!lost)
             {
                 IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
                 IS("STAT_START;0", "STAT;START;0;2;jump;100");
-                CHECK(fake_ops > 10);
+                // As in 0.3.0: marker (blank here), 3 sectors, 36 pages. Then nothing but the
+                // operation that clears the marker.
+                CHECK(acked && reports == 1 && ops_at_report - ops_at_ack == 1 + 3 + 36);
+                CHECK(fake_ops - ops_at_report >= 2);
                 break;
             }
             CHECK(upd_boot_prepare());
             bool is_new = memcmp(fake_flash + UPD_APP_OFFSET, img_b, IMG_SIZE) == 0;
             CHECK(is_new || memcmp(fake_flash + UPD_APP_OFFSET, img_a, IMG_SIZE) == 0);
             bool pending = upd_marker_pending();
+            int seen = reports;
+            long reported_at = ops_at_report;
             start(STATS_START_POWER);
-            if (!is_new)
+            CHECK(reports - seen == pending);
+            if (!acked)
             {
-                // The install never began
+                // In the save: the KVM got no acknowledgement, and nothing happened
+                CHECK(!is_new && !pending);
                 IS("UPD_LAST", "STAT;UPD_LAST;none;0");
-                CHECK(rec.starts == 2 && rec.ran_s[0] != -1);
-                before++;
+                CHECK(rec.starts == 2 && (rec.ran_s[0] == 100 || rec.ran_s[0] == 0));
+                in_save++;
             }
-            else if (pending)
+            else if (at < ops_at_ack + 1 && !is_new)
             {
+                // The marker itself, as in 0.3.0: the old firmware runs
+                IS("UPD_LAST", "STAT;UPD_LAST;none;0");
+                CHECK(rec.starts == 2 && rec.ran_s[0] == 100 && !pending);
+            }
+            else if (seen == 0)
+            {
+                // Installing
                 IS("UPD_LAST", "STAT;UPD_LAST;finished;1");
-                CHECK(rec.starts == 2 || rec.starts == 3);
-                finished++;
+                CHECK(is_new && pending && rec.starts == 2 && rec.ran_s[0] == 100);
+                in_install++;
+            }
+            else if (at == reported_at)
+            {
+                // Clearing the marker: either it counts, then all is reported once more, or
+                // it does not, then the marker tells what was not saved
+                IS("UPD_LAST", pending ? "STAT;UPD_LAST;finished;1" : "STAT;UPD_LAST;jump;0");
+                CHECK(is_new && rec.starts == 2 && rec.ran_s[0] == 100);
+                in_clear++;
             }
             else
             {
-                // Lost while the marker was cleared: noted before
+                // The first save. The install is over: no trial start is used up.
+                CHECK(is_new && !pending);
                 IS("UPD_LAST", "STAT;UPD_LAST;jump;0");
-                CHECK(rec.starts == 3 && rec.kind[1] == STATS_START_JUMP);
-                jumps++;
+                CHECK((rec.starts == 2 && rec.ran_s[0] == 100) || (rec.starts == 3 && rec.ran_s[0] == 0));
+                in_start_save++;
             }
             // It stays like this
             char last[64];
@@ -972,9 +1095,64 @@ static void test_last_install_power_loss(void)
             IS("UPD_LAST", last);
         }
     }
-    printf("power loss from UPD_APPLY to the new firmware: %d before the install, %d finished, %d noted before\n", before,
-           finished, jumps);
-    CHECK(before >= 2 && finished > 50 && jumps >= 1);
+    printf("power loss from UPD_APPLY to the first save: %d in the save before, %d installing, %d clearing the marker, %d in the first save\n",
+           in_save, in_install, in_clear, in_start_save);
+    CHECK(in_save >= 4 && in_install > 100 && in_clear == 4 && in_start_save >= 4);
+
+    // Power lost in the first save of every start, for ever: the firmware reported once and
+    // is started every time. Also after an install that the first stage finished.
+    for (volatile int finished = 0; finished < 2; finished++)
+    {
+        setup(9000);
+        start(STATS_START_POWER);
+        stage(img_b);
+        reports = 0;
+        if (finished)
+        {
+            upd_marker_set();
+        }
+        else
+        {
+            save_and_install(img_b);
+        }
+        for (volatile int i = 0; i < 4 * UPD_TRIAL_MAX; i++)
+        {
+            if (finished || i > 0)
+            {
+                CHECK(upd_boot_prepare());
+            }
+            fake_cut_at = fake_ops + (upd_marker_pending() ? 1 : 0);
+            if (setjmp(fake_power_loss) == 0)
+            {
+                start(finished || i > 0 ? STATS_START_POWER : STATS_START_JUMP);
+                CHECK(!"no save");
+            }
+            fake_cut_at = -1;
+        }
+        CHECK(reports == 1 && upd_boot_prepare());
+        start(STATS_START_POWER);
+        IS("UPD_LAST", finished ? "STAT;UPD_LAST;finished;1" : "STAT;UPD_LAST;jump;0");
+    }
+
+    // 0.4.0, then 0.3.x, then the same 0.4.0 again and power lost before its first save: the
+    // time in the record is not that of the run before
+    setup(9001);
+    start(STATS_START_POWER);
+    now += 80 * SECOND;
+    save_and_install(img_b);
+    start_old();
+    install(img_a);
+    fake_cut_at = fake_ops + 1;
+    fake_cut_keeps = true;
+    if (setjmp(fake_power_loss) == 0)
+    {
+        start(STATS_START_JUMP);
+    }
+    fake_cut_at = -1;
+    fake_cut_keeps = false;
+    CHECK(upd_boot_prepare());
+    start(STATS_START_POWER);
+    CHECK(rec.ran_s[0] == -1);
 }
 
 // The settings of the board: the same file and code in 0.3.0 and here, nothing of this
@@ -1006,8 +1184,15 @@ static void test_other_data(void)
     CHECK(STATS_FLASH_OFFSET + STATS_FLASH_SECTORS * UPD_SECTOR_SIZE <= 1024 * 1024);
 }
 
-int main(void)
+// test_stats [budget]: everything but the write budget, or only that
+int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "budget") == 0)
+    {
+        test_budget();
+        printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     test_commands();
     test_starts();
     test_sags();
@@ -1018,7 +1203,6 @@ int main(void)
     test_last_install();
     test_last_install_power_loss();
     test_other_data();
-    test_budget();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -55,9 +55,20 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
 }
 
-void upd_apply_staged(void)
+void upd_before_apply(void)
 {
     stats_before_apply(now_us());
+}
+
+void stats_report_install(void)
+{
+    char msg[64];
+    snprintf(msg, sizeof(msg), "EXTVER;jetkvm-dc;%s\n", version);
+    uart_puts(msg);
+}
+
+void upd_apply_staged(void)
+{
     upd_apply();
 }
 
@@ -103,7 +114,7 @@ int main(int argc, char **argv)
     }
 
     fake_flash_reset(1);
-    stats_init(STATS_START_POWER, now_us());
+    stats_start(STATS_START_POWER, now_us());
     bool power = true;
     uint64_t next_sample = now_us();
     uint32_t next_reading = now_ms() + 1000;
@@ -157,17 +168,7 @@ int main(int argc, char **argv)
             bool full = (uint8_t)image[UPD_FULL_VERSION] != 0xff;
             snprintf(version, sizeof(version), "%.*s", full ? 31 : 16,
                      report_version ? report_version : image + (full ? UPD_FULL_VERSION : UPD_DESC_VERSION));
-            bool installed = upd_marker_pending();
-            if (installed)
-            {
-                snprintf(msg, sizeof(msg), "EXTVER;jetkvm-dc;%s\n", version);
-                uart_puts(msg);
-            }
-            stats_init(STATS_START_JUMP, now_us());
-            if (installed)
-            {
-                upd_marker_clear();
-            }
+            stats_start(STATS_START_JUMP, now_us());
         }
         if ((int32_t)(now_ms() - next_reading) >= 0)
         {
